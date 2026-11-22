@@ -1,0 +1,10 @@
+# <type>(<scope>): <imperative description>
+#
+# After a blank line, write the required body as a list using "- " for each item.
+# - Explain why the change is needed.
+# - Describe any relevant impact.
+#
+# After a blank line, add any trailers. Use git commit -s for Signed-off-by.
+# Use BREAKING CHANGE: <impact and migration steps> when applicable.
+#
+# Types and a complete example are in CONTRIBUTING.md.

@@ -1,0 +1,41 @@
+name: Bug report
+description: Report a problem with Foina.
+labels: [bug]
+body:
+  - type: input
+    id: version
+    attributes:
+      label: Foina version or commit
+    validations:
+      required: true
+
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      description: Include your operating system and where you saw the problem, such as the CLI or desktop app.
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps-to-reproduce
+    attributes:
+      label: Steps to reproduce
+      description: List the steps and include any commands or inputs needed to reproduce the problem.
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected-behavior
+    attributes:
+      label: Expected behavior
+    validations:
+      required: true
+
+  - type: textarea
+    id: actual-behavior
+    attributes:
+      label: Actual behavior
+      description: Include relevant error messages or logs with credentials and private data removed.
+    validations:
+      required: true

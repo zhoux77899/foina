@@ -1,0 +1,27 @@
+name: Feature request
+description: Propose a feature or improvement for Foina.
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem to solve
+      description: Describe who encounters the problem and when it occurs.
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposed-behavior
+    attributes:
+      label: Proposed behavior
+      description: Describe the workflow or behavior you want Foina to support.
+    validations:
+      required: true
+
+  - type: textarea
+    id: acceptance-criteria
+    attributes:
+      label: Acceptance criteria
+      description: List the observable outcomes that would show the proposal is complete.
+    validations:
+      required: true

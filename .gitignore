@@ -1,0 +1,88 @@
+# Installed Node.js dependencies and package manager caches
+node_modules/
+.npm/
+.pnpm-store/
+.yarn/cache/
+.yarn/unplugged/
+.yarn/install-state.gz
+.yarn/build-state.yml
+.pnp.*
+
+# Generated TypeScript, bundler, and desktop packaging output
+dist/
+out/
+*.tsbuildinfo
+.vite/
+.vite-temp/
+.rollup.cache/
+vite.config.*.timestamp-*
+/release/
+/apps/desktop/release/
+/*.tgz
+
+# Build tool caches
+.cache/
+.parcel-cache/
+.turbo/
+.nx/cache/
+.nx/workspace-data/
+.eslintcache
+.stylelintcache
+
+# Coverage, test reports, and browser test output
+coverage/
+.nyc_output/
+test-results/
+playwright-report/
+playwright/.cache/
+blob-report/
+
+# Package manager logs, runtime dumps, and local temporary data
+npm-debug.log*
+pnpm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+bun-debug.log*
+report.[0-9]*.[0-9]*.[0-9]*.[0-9]*.json
+*.heapsnapshot
+/logs/
+/tmp/
+*.pid
+*.pid.lock
+
+# Local environment values. Keep shareable templates.
+.env
+.env.*
+.envrc.local
+!.env.example
+!.env.*.example
+!.env.sample
+!.env.*.sample
+!.env.template
+!.env.*.template
+
+# Editor state. Keep shared VS Code tasks, launch settings, and extensions.
+.idea/workspace.xml
+.idea/shelf/
+.idea/httpRequests/
+/.vscode/*
+!/.vscode/extensions.json
+!/.vscode/launch.json
+!/.vscode/settings.json
+!/.vscode/tasks.json
+*.code-workspace
+.vs/
+*.swp
+*.swo
+*~
+
+# Operating system metadata
+.DS_Store
+.AppleDouble
+.Spotlight-V100
+.Trashes
+._*
+Desktop.ini
+Thumbs.db
+ehthumbs.db
+$RECYCLE.BIN/
