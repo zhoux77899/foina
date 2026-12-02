@@ -1,12 +1,15 @@
 # Foina
 
-<img src="apps/desktop/resources/foina.png" width="64" height="64" alt="Foina leaping stone marten">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="apps/desktop/resources/foina-dark.svg">
+  <img src="apps/desktop/resources/foina.png" width="64" height="64" alt="Foina leaping stone marten">
+</picture>
 
-Foina is an independent agent harness for developers. The desktop app can open and switch between local workspaces. Foina takes its name from the stone marten (*Martes foina*).
+Foina is an independent agent harness for developers, named after the stone marten (*Martes foina*). Its desktop app opens local workspaces and lets you switch between them.
 
 ## Run the desktop app
 
-Install [Node.js](https://nodejs.org/) 22.12 or later and [Bun](https://bun.sh/) 1.4.5 or later. Run these commands from the repository root.
+Install [Node.js](https://nodejs.org/) 22.12 or later and [Bun](https://bun.sh/) 1.4.5 or later, then run these commands from the repository root.
 
 ```sh
 bun install --frozen-lockfile
@@ -14,33 +17,33 @@ bun run setup:desktop
 bun run dev
 ```
 
-The setup script downloads the Electron binary. The app starts before the Foina Runtime is running or any model credentials are configured.
+`bun run setup:desktop` downloads the Electron binary. You can launch the app without starting the Foina Runtime or configuring model credentials.
 
-Use **Add project** in the sidebar to open a folder. Open projects stay available until Foina closes. Select one in the sidebar to switch workspaces and return to its last selected tab. Hover over a project name or focus it with the keyboard to see its full path. Foina remembers the project list for your next launch.
+Choose **Add project** in the sidebar and pick a folder. To switch workspaces, select an open project in the sidebar. Foina returns you to the tab you last used in that project. Hover over a project name or focus it with the keyboard to see its full path.
 
-Open **Settings** from the sidebar to change the theme or display language. Foina saves both preferences between launches.
+Projects stay open until you quit. On your next launch, Foina shows the saved project list. Open **Settings** from the sidebar to set the theme and display language. Both preferences carry over when you restart.
 
 ## Verify the desktop app
 
-Run the following from the repository root after setup. The offline tests launch Electron with a temporary profile and simulate folder choices to exercise the app without a model or a network connection.
+After setup, run these checks from the repository root. The tests launch Electron with a temporary profile and simulate folder choices. They run offline and need no model.
 
 ```sh
 bun run typecheck
 bun run test
 ```
 
-Run `bun run build` to build without running the tests. Run `bun run start` to open the built app and try the native folder picker.
+For just the build step, run `bun run build`. To try the native folder picker, launch the built app with `bun run start`.
 
 ## Architecture
 
-The planned command-line and desktop apps share a Foina Runtime. The Runtime owns the agent loop, tool authorization and execution, and the Session and Run lifecycle. A Foina model adapter uses Pi's `pi-ai` for model access and streaming. The CLI can use `pi-tui` for its terminal interface. [Pi upstream](https://github.com/earendil-works/pi)
+The desktop app and planned CLI will share a Foina Runtime. The Runtime will run the agent loop, authorize and execute tools, and manage the Session and Run lifecycle. A Foina adapter will use Pi's `pi-ai` for model access and streaming. The CLI can use `pi-tui` for its terminal interface. [Pi upstream](https://github.com/earendil-works/pi)
 
 ## Contributing
 
-Find planned work, report bugs, or propose changes in [GitHub Issues](https://github.com/zhoux77899/foina/issues).
+Use [GitHub Issues](https://github.com/zhoux77899/foina/issues) to see what's planned, report a bug, or propose a change.
 
-For the contribution workflow and commit rules, see [CONTRIBUTING.md](CONTRIBUTING.md). Development instructions for coding agents are in [AGENTS.md](AGENTS.md).
+Read [CONTRIBUTING.md](CONTRIBUTING.md) for the contribution workflow and commit rules. See [AGENTS.md](AGENTS.md) for instructions for coding agents.
 
 ## License
 
-Foina is released under the [MIT License](LICENSE).
+Foina uses the [MIT License](LICENSE).
