@@ -5,6 +5,11 @@
 - Review the full diff and run the repository checks that cover the change. For documentation, verify links, paths, and examples against the repository. Report which checks ran and any gaps.
 - Read [CONTRIBUTING.md](CONTRIBUTING.md) before preparing a commit or pull request.
 
+## Frontend
+
+- Avoid unnecessary secondary labels and descriptions. Let the layout do the explaining.
+- Use message catalogs for all app-authored UI text, including accessible names and error messages.
+
 ## Agent skills
 
 ### Issue tracker

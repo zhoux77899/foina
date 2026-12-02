@@ -1,0 +1,410 @@
+import assert from "node:assert/strict";
+import { access, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { basename, join, sep } from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+import { _electron, expect } from "@playwright/test";
+import electronPath from "electron";
+
+const desktopDirectory = fileURLToPath(new URL("../", import.meta.url));
+const mainEntry = fileURLToPath(new URL("../out/main/index.js", import.meta.url));
+
+async function createFixture(t) {
+  await access(mainEntry);
+  const directory = await mkdtemp(join(tmpdir(), "foina-desktop-"));
+  let app;
+
+  async function close() {
+    if (app) {
+      await app.close();
+      app = undefined;
+    }
+  }
+
+  t.after(async () => {
+    try {
+      await close();
+    } finally {
+      await rm(directory, { recursive: true, force: true, maxRetries: 5 });
+    }
+  });
+
+  const userData = join(directory, "user data");
+  const first = join(directory, "Example project");
+  const second = join(directory, "Foina 桌面");
+  const entry = join(directory, "test-main.cjs");
+  const missing = join(directory, "Removed project");
+  const file = join(directory, "notes.txt");
+
+  await Promise.all([mkdir(userData), mkdir(first), mkdir(second), writeFile(file, "example")]);
+  await writeFile(
+    entry,
+    [
+      'const { app } = require("electron");',
+      `app.setPath("userData", ${JSON.stringify(userData)});`,
+      `require(${JSON.stringify(mainEntry)});`,
+    ].join("\n"),
+  );
+
+  const env = { ...process.env };
+  delete env.ELECTRON_RUN_AS_NODE;
+  delete env.ELECTRON_RENDERER_URL;
+
+  return {
+    first: await realpath(first),
+    second: await realpath(second),
+    missing,
+    file,
+    preferencesFile: join(userData, "preferences.json"),
+    close,
+    async launch() {
+      app = await _electron.launch({
+        executablePath: electronPath,
+        args: [entry],
+        chromiumSandbox: true,
+        cwd: desktopDirectory,
+        env,
+        colorScheme: null,
+        timeout: 20_000,
+      });
+      const window = await app.firstWindow();
+      return { app, window };
+    },
+  };
+}
+
+async function respondToPicker(app, button, selectedPath) {
+  await app.evaluate(({ BrowserWindow, dialog }, path) => {
+    globalThis.foinaTestDialogCalls = [];
+    dialog.showOpenDialog = async (owner, options) => {
+      globalThis.foinaTestDialogCalls.push({
+        hasOwner: owner instanceof BrowserWindow,
+        directoryOnly:
+          options.properties.includes("openDirectory") &&
+          !options.properties.includes("openFile") &&
+          !options.properties.includes("multiSelections"),
+      });
+      return { canceled: path === null, filePaths: path === null ? [] : [path] };
+    };
+  }, selectedPath);
+
+  await expect(button).toBeEnabled();
+  await button.press("Enter");
+  await expect
+    .poll(() => app.evaluate(() => globalThis.foinaTestDialogCalls))
+    .toEqual([{ hasOwner: true, directoryOnly: true }]);
+}
+
+function projectButton(window, path) {
+  return window.getByRole("button", { name: basename(path), exact: true });
+}
+
+async function expectActiveProject(window, path) {
+  const project = projectButton(window, path);
+  await expect(project).toHaveAttribute("aria-current", "true");
+  await expect(project).toHaveAccessibleDescription(path);
+}
+
+async function selectSetting(window, setting, option) {
+  const trigger = window.getByTestId(`settings-${setting}`);
+  await trigger.click();
+  await window.getByRole("option", { name: option, exact: true }).click();
+  await expect(trigger).toContainText(option);
+}
+
+async function expectTheme(app, window, preference) {
+  await expect.poll(() => app.evaluate(({ nativeTheme }) => nativeTheme.themeSource)).toBe(preference);
+  const isDark = await app.evaluate(({ nativeTheme }) => nativeTheme.shouldUseDarkColors);
+  await expect.poll(() => window.evaluate(() => matchMedia("(prefers-color-scheme: dark)").matches)).toBe(isDark);
+}
+
+test("opens, cancels, retries, and switches workspaces from the built desktop app", async (t) => {
+  const fixture = await createFixture(t);
+  const { app, window } = await fixture.launch();
+  const addProject = window.getByTestId("sidebar-open");
+  const toastRegion = window.getByTestId("toast-region");
+  const alert = toastRegion.getByRole("alert");
+  const folderToast = toastRegion.getByTestId("folder-error");
+  const retry = window.getByTestId("retry-picker");
+  const firstProject = projectButton(window, fixture.first);
+  const secondProject = projectButton(window, fixture.second);
+  const chat = window.getByTestId("tab-chat");
+  const editor = window.getByTestId("tab-editor");
+
+  await expect(window).toHaveURL(/^file:/);
+  await expect(addProject).toBeVisible();
+  await expect(window.getByTestId("tab-chat")).toHaveCount(0);
+  const initialState = await window.evaluate(() => window.foina.getState());
+  assert.equal(initialState.activeWorkspace, null);
+  assert.deepEqual(initialState.openWorkspaces, []);
+  assert.deepEqual(initialState.recentWorkspaces, []);
+  assert.equal(initialState.languagePreference, "system");
+  assert.equal(initialState.themePreference, "system");
+
+  const restingColor = await addProject.evaluate((button) => getComputedStyle(button).color);
+  await respondToPicker(app, addProject, null);
+  await expect(addProject).toBeFocused();
+  await expect(addProject.and(window.locator(":focus-visible"))).toBeVisible();
+  await expect(addProject).toHaveCSS("opacity", "1");
+  await expect(addProject).not.toHaveCSS("color", restingColor);
+  await expect(addProject).toHaveCSS("outline-style", "none");
+  await expect(addProject).toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
+  await expect(window.getByTestId("tab-chat")).toHaveCount(0);
+  await expect(alert).toHaveCount(0);
+
+  await respondToPicker(app, addProject, fixture.missing);
+  await expect(alert).toBeVisible();
+  await expect(addProject).toBeFocused();
+  await expect(retry).toBeVisible();
+  const missingMessage = await alert.innerText();
+  assert.notEqual(missingMessage.trim(), "");
+
+  await respondToPicker(app, retry, fixture.first);
+  await expectActiveProject(window, fixture.first);
+  await expect(addProject).toBeFocused();
+  await expect(alert).toHaveCount(0);
+  await expect(chat).toHaveAttribute("aria-selected", "true");
+  await expect(editor).toBeVisible();
+  await expect(firstProject).toHaveAttribute("data-open", "true");
+  await window.getByRole("main").hover();
+  await firstProject.hover();
+  await expect(window.getByRole("tooltip")).toHaveText(fixture.first);
+
+  await respondToPicker(app, addProject, fixture.second);
+  await expectActiveProject(window, fixture.second);
+  await expect(firstProject).toHaveAttribute("data-open", "true");
+  await expect(firstProject).not.toHaveAttribute("aria-current");
+  await expect(secondProject).toHaveAttribute("data-open", "true");
+  await respondToPicker(app, addProject, null);
+  await expectActiveProject(window, fixture.second);
+  await expect(addProject).toBeFocused();
+
+  const tabStrip = window.getByRole("tablist");
+  const tabStripBounds = await tabStrip.boundingBox();
+  assert(tabStripBounds, "The active workspace must have a visible tab strip");
+  await respondToPicker(app, addProject, fixture.file);
+  await expect(alert).toBeVisible();
+  await expect(alert).not.toHaveText(missingMessage);
+  await expectActiveProject(window, fixture.second);
+  assert.deepEqual(await tabStrip.boundingBox(), tabStripBounds);
+  await expect
+    .poll(() => folderToast.evaluate((toast) => {
+      const bounds = toast.getBoundingClientRect();
+      return bounds.left > innerWidth / 2 && bounds.top > innerHeight / 2
+        && bounds.right <= innerWidth && bounds.bottom <= innerHeight;
+    }))
+    .toBe(true);
+  await editor.click();
+  await expect(editor).toHaveAttribute("aria-selected", "true");
+
+  await respondToPicker(app, retry, null);
+  await expect(alert).toBeVisible();
+  await expect(retry).toBeFocused();
+
+  await respondToPicker(app, retry, `${fixture.second}${sep}.`);
+  await expectActiveProject(window, fixture.second);
+  await expect(alert).toHaveCount(0);
+  await expect(addProject).toBeFocused();
+  await expect(secondProject).toHaveCount(1);
+  await expect(editor).toHaveAttribute("aria-selected", "true");
+  const finalState = await window.evaluate(() => window.foina.getState());
+  assert.equal(finalState.recentWorkspaces.length, 2);
+  assert.deepEqual(finalState.openWorkspaces.map(({ path }) => path), [fixture.first, fixture.second]);
+
+  await firstProject.press("Enter");
+  await expectActiveProject(window, fixture.first);
+  await expect(chat).toHaveAttribute("aria-selected", "true");
+  await expect(secondProject).toHaveAttribute("data-open", "true");
+  await expect(secondProject).not.toHaveAttribute("aria-current");
+
+  await secondProject.press("Enter");
+  await expectActiveProject(window, fixture.second);
+  await expect(editor).toHaveAttribute("aria-selected", "true");
+});
+
+test("restores saved projects, language, and theme behind an isolated preload", async (t) => {
+  const fixture = await createFixture(t);
+  const saved = [fixture.first, fixture.second].map((path, index) => ({
+    id: `saved-${index + 1}`,
+    name: basename(path),
+    path,
+  }));
+  await writeFile(fixture.preferencesFile, JSON.stringify({
+    version: 1,
+    languagePreference: "system",
+    recentWorkspaces: saved,
+  }));
+  const { app, window } = await fixture.launch();
+
+  const preferences = await app.evaluate(({ BrowserWindow }) => {
+    const { contextIsolation, nodeIntegration, sandbox } =
+      BrowserWindow.getAllWindows()[0].webContents.getLastWebPreferences();
+    return { contextIsolation, nodeIntegration, sandbox };
+  });
+  assert.deepEqual(preferences, { contextIsolation: true, nodeIntegration: false, sandbox: true });
+
+  const exposed = await window.evaluate(() => ({
+    require: typeof window.require,
+    members: Object.keys(window.foina).sort(),
+  }));
+  assert.deepEqual(exposed, {
+    require: "undefined",
+    members: ["getState", "openWorkspace", "pickWorkspace", "platform", "setLanguagePreference", "setThemePreference"],
+  });
+
+  const legacyState = await window.evaluate(() => window.foina.getState());
+  assert.deepEqual(legacyState.recentWorkspaces, saved);
+  assert.deepEqual(legacyState.openWorkspaces, []);
+  assert.equal(legacyState.themePreference, "system");
+  assert.equal(legacyState.storageError, null);
+  await expectTheme(app, window, "system");
+
+  await projectButton(window, fixture.first).click();
+  await expectActiveProject(window, fixture.first);
+  await projectButton(window, fixture.second).click();
+  await expectActiveProject(window, fixture.second);
+
+  const editor = window.getByTestId("tab-editor");
+  await editor.click();
+  await expect(editor).toHaveAttribute("aria-selected", "true");
+  const openSettings = window.getByTestId("settings-open");
+  await openSettings.press("Enter");
+  const settingsSidebar = window.getByTestId("settings-sidebar");
+  const page = window.getByTestId("settings-page");
+  const back = settingsSidebar.getByTestId("settings-back");
+  await expect(settingsSidebar.getByRole("button")).toHaveCount(1);
+  await expect(back).toBeFocused();
+  await expect(page).toBeVisible();
+  await expect(page.getByTestId("settings-back")).toHaveCount(0);
+  await expect(window.getByTestId("project-row")).toHaveCount(0);
+  await expect(window.getByTestId("sidebar-open")).toHaveCount(0);
+  await expect(openSettings).toHaveCount(0);
+  await expect(window.getByRole("tablist")).toHaveCount(0);
+  const sidebarContent = await settingsSidebar.evaluate((sidebar) => {
+    const { paddingLeft, paddingRight, paddingTop } = getComputedStyle(sidebar);
+    return {
+      top: sidebar.getBoundingClientRect().top + Number.parseFloat(paddingTop),
+      width: sidebar.clientWidth - Number.parseFloat(paddingLeft) - Number.parseFloat(paddingRight),
+    };
+  });
+  const backBounds = await back.boundingBox();
+  assert(backBounds && Math.abs(backBounds.width - sidebarContent.width) < 1, "Back fills the sidebar width");
+  assert(Math.abs(backBounds.y - sidebarContent.top) < 1, "Back is at the top of the sidebar");
+
+  const language = window.getByTestId("settings-language");
+  const theme = window.getByTestId("settings-theme");
+  await selectSetting(window, "language", "English");
+  await expect(language).toHaveAccessibleName(/Language/);
+  await expect(theme).toHaveAccessibleName(/Theme/);
+  await expect(theme).toContainText("Follow system");
+  await selectSetting(window, "theme", "Dark");
+  await expectTheme(app, window, "dark");
+  await expect(back).toHaveAccessibleName("Back to app");
+  await back.press("Enter");
+  await expect(openSettings).toBeFocused();
+  await expect(settingsSidebar).toHaveCount(0);
+  await expectActiveProject(window, fixture.second);
+  await expect(projectButton(window, fixture.first)).toHaveAttribute("data-open", "true");
+  await expect(editor).toHaveAttribute("aria-selected", "true");
+
+  await respondToPicker(app, window.getByTestId("sidebar-open"), fixture.missing);
+  const englishToast = window.getByTestId("toast-region").getByTestId("folder-error");
+  await expect(englishToast.getByRole("alert")).toContainText("Cannot open folder");
+  await expect(englishToast.getByRole("alert")).toContainText("The folder may have been moved or deleted.");
+  await expect(englishToast.getByTestId("retry-picker")).toHaveAccessibleName("Try again");
+  const dismissEnglish = englishToast.getByTestId("dismiss-toast");
+  await expect(dismissEnglish).toHaveAccessibleName("Dismiss notification");
+  await dismissEnglish.press("Enter");
+  await expect(englishToast).toHaveCount(0);
+  await expect(window.getByTestId("sidebar-open")).toBeFocused();
+
+  await openSettings.click();
+  await selectSetting(window, "language", "简体中文");
+  await expect(language).toHaveAccessibleName(/语言/);
+  await expect(theme).toHaveAccessibleName(/主题/);
+  await expect(theme).toContainText("深色");
+  await expect(back).toHaveAccessibleName("返回应用");
+  await fixture.close();
+
+  const restarted = await fixture.launch();
+  const firstProject = projectButton(restarted.window, fixture.first);
+  const secondProject = projectButton(restarted.window, fixture.second);
+  await expect(firstProject).toBeVisible();
+  await expect(secondProject).toBeVisible();
+  await expect(firstProject).not.toHaveAttribute("data-open");
+  await expect(secondProject).not.toHaveAttribute("data-open");
+  await expect(restarted.window.getByTestId("tab-chat")).toHaveCount(0);
+  const restoredState = await restarted.window.evaluate(() => window.foina.getState());
+  assert.equal(restoredState.activeWorkspace, null);
+  assert.deepEqual(restoredState.openWorkspaces, []);
+  assert.equal(restoredState.themePreference, "dark");
+  await expectTheme(restarted.app, restarted.window, "dark");
+  assert.deepEqual(restoredState.recentWorkspaces.map(({ path }) => path), [
+    fixture.first,
+    fixture.second,
+  ]);
+
+  await respondToPicker(restarted.app, restarted.window.getByTestId("sidebar-open"), fixture.missing);
+  const chineseToast = restarted.window.getByTestId("toast-region").getByTestId("folder-error");
+  await expect(chineseToast.getByRole("alert")).toContainText("无法打开文件夹");
+  await expect(chineseToast.getByRole("alert")).toContainText("文件夹可能已被移动或删除。");
+  await expect(chineseToast.getByTestId("retry-picker")).toHaveAccessibleName("重试");
+  const dismissChinese = chineseToast.getByTestId("dismiss-toast");
+  await expect(dismissChinese).toHaveAccessibleName("关闭通知");
+  await dismissChinese.press("Enter");
+  await expect(chineseToast).toHaveCount(0);
+  await expect(restarted.window.getByTestId("sidebar-open")).toBeFocused();
+
+  const settings = restarted.window.getByTestId("settings-open");
+  await expect(settings).toHaveAccessibleName("设置");
+  await settings.click();
+  const restoredBack = restarted.window.getByTestId("settings-sidebar").getByTestId("settings-back");
+  await expect(restoredBack).toHaveAccessibleName("返回应用");
+  const restoredLanguage = restarted.window.getByTestId("settings-language");
+  await expect(restoredLanguage).toContainText("简体中文");
+  const restoredTheme = restarted.window.getByTestId("settings-theme");
+  await expect(restoredTheme).toHaveAccessibleName(/主题/);
+  await expect(restoredTheme).toContainText("深色");
+  await selectSetting(restarted.window, "theme", "浅色");
+  await expectTheme(restarted.app, restarted.window, "light");
+  await selectSetting(restarted.window, "theme", "跟随系统");
+  await expectTheme(restarted.app, restarted.window, "system");
+
+  await selectSetting(restarted.window, "language", "English");
+  await expect(restoredLanguage).toHaveAccessibleName(/Language/);
+  await expect(restoredBack).toHaveAccessibleName("Back to app");
+  await restoredBack.press("Enter");
+  await expect(settings).toBeFocused();
+  await firstProject.press("Enter");
+  await expectActiveProject(restarted.window, fixture.first);
+  await expect(firstProject).toHaveAttribute("data-open", "true");
+  await expect(secondProject).not.toHaveAttribute("data-open");
+});
+
+test("keeps a malformed preferences file intact while work continues in memory", async (t) => {
+  const fixture = await createFixture(t);
+  const brokenPreferences = '{"languagePreference":';
+  await writeFile(fixture.preferencesFile, brokenPreferences);
+  const { app, window } = await fixture.launch();
+
+  const warning = window.getByTestId("toast-region").getByRole("status");
+  await expect(warning).toBeVisible();
+  const initialState = await window.evaluate(() => window.foina.getState());
+  assert.equal(initialState.storageError, "read");
+
+  await respondToPicker(app, window.getByTestId("sidebar-open"), fixture.first);
+  await expectActiveProject(window, fixture.first);
+  await window.getByTestId("settings-open").click();
+  await selectSetting(window, "language", "English");
+  await expect(warning).toBeVisible();
+  await window.getByTestId("toast-region").getByTestId("dismiss-toast").press("Enter");
+  await expect(warning).toHaveCount(0);
+  await expect(window.getByTestId("settings-back")).toBeFocused();
+
+  const state = await window.evaluate(() => window.foina.getState());
+  assert.equal(state.activeWorkspace?.path, fixture.first);
+  assert.equal(state.languagePreference, "en");
+  assert.equal(state.storageError, "read");
+  assert.equal(await readFile(fixture.preferencesFile, "utf8"), brokenPreferences);
+});
