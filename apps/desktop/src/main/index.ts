@@ -3,17 +3,20 @@ import { pathToFileURL } from 'node:url'
 import {
   app,
   BrowserWindow,
+  clipboard,
   dialog,
   ipcMain,
   nativeTheme,
   type IpcMainInvokeEvent,
 } from 'electron'
+import { createRuntimeClient, type Session } from '../../../../packages/runtime/src/client'
 import {
   desktopChannel,
   desktopTitleBarHeight,
   isLanguagePreference,
   isThemePreference,
   resolveSystemLanguage,
+  type SessionSummary,
   type WorkspaceOpenResult,
 } from '../shared/desktop'
 import { createWorkspaceController } from './workspaces'
@@ -21,6 +24,10 @@ import { createWorkspaceController } from './workspaces'
 const isWindows = process.platform === 'win32'
 const isMac = process.platform === 'darwin'
 const appIcon = join(__dirname, '../../resources', isWindows ? 'foina-app.ico' : 'foina-app.png')
+
+function sessionSummary({ id, title, createdAt }: Session): SessionSummary {
+  return { id, title, createdAt }
+}
 
 function frameColors() {
   return nativeTheme.shouldUseDarkColors
@@ -62,6 +69,14 @@ async function start(): Promise<void> {
     join(app.getPath('userData'), 'preferences.json'),
     () => resolveSystemLanguage(app.getPreferredSystemLanguages()),
   )
+  const runtime = createRuntimeClient({
+    directory: process.env.FOINA_RUNTIME_DIRECTORY,
+    launch: {
+      executable: process.execPath,
+      entry: join(__dirname, 'runtime.js'),
+      env: { ELECTRON_RUN_AS_NODE: '1' },
+    },
+  })
   nativeTheme.themeSource = controller.getState().themePreference
 
   function requireAppWindow(event: IpcMainInvokeEvent): BrowserWindow {
@@ -74,6 +89,28 @@ async function start(): Promise<void> {
       return mainWindow
     }
     throw new Error('UNTRUSTED_DESKTOP_SENDER')
+  }
+
+  function connectWorkspace(result: WorkspaceOpenResult): WorkspaceOpenResult {
+    if (result.status === 'opened') {
+      // The workspace stays open on failure. Listing its Sessions surfaces the error and retries.
+      void runtime.connect().catch(() => undefined)
+    }
+    return result
+  }
+
+  function requireWorkspacePath(id: unknown): string {
+    const workspace = controller.getState().openWorkspaces.find((workspace) => workspace.id === id)
+    if (!workspace) throw new Error('WORKSPACE_NOT_OPEN')
+    return workspace.path
+  }
+
+  async function requireSession(workspaceId: unknown, sessionId: unknown): Promise<Session> {
+    const workspacePath = requireWorkspacePath(workspaceId)
+    if (typeof sessionId !== 'string') throw new Error('INVALID_SESSION_ID')
+    const session = await runtime.openSession(sessionId)
+    if (session?.workspacePath !== workspacePath) throw new Error('SESSION_NOT_FOUND_IN_WORKSPACE')
+    return session
   }
 
   ipcMain.handle(desktopChannel.getState, (event) => {
@@ -95,7 +132,7 @@ async function start(): Promise<void> {
 
       const [path] = selection.filePaths
       return path
-        ? await controller.openPickedWorkspace(path)
+        ? connectWorkspace(await controller.openPickedWorkspace(path))
         : { status: 'failed', reason: 'unknown' }
     } catch {
       return { status: 'failed', reason: 'unknown' }
@@ -103,10 +140,24 @@ async function start(): Promise<void> {
       pickerOpen = false
     }
   })
-  ipcMain.handle(desktopChannel.openWorkspace, (event, id: unknown) => {
+  ipcMain.handle(desktopChannel.openWorkspace, async (event, id: unknown): Promise<WorkspaceOpenResult> => {
     requireAppWindow(event)
     if (typeof id !== 'string') return { status: 'failed', reason: 'unknown-workspace' }
-    return controller.openWorkspace(id)
+    return connectWorkspace(await controller.openWorkspace(id))
+  })
+  ipcMain.handle(desktopChannel.listSessions, async (event, workspaceId: unknown) => {
+    requireAppWindow(event)
+    return (await runtime.listSessions(requireWorkspacePath(workspaceId))).map(sessionSummary)
+  })
+  ipcMain.handle(desktopChannel.openSession, async (event, workspaceId: unknown, sessionId: unknown) => {
+    requireAppWindow(event)
+    return sessionSummary(await requireSession(workspaceId, sessionId))
+  })
+  ipcMain.handle(desktopChannel.copySessionId, async (event, workspaceId: unknown, sessionId: unknown) => {
+    requireAppWindow(event)
+    const session = await requireSession(workspaceId, sessionId)
+    requireAppWindow(event)
+    clipboard.writeText(session.id)
   })
   ipcMain.handle(desktopChannel.setLanguagePreference, (event, preference: unknown) => {
     requireAppWindow(event)

@@ -6,6 +6,7 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { _electron, expect } from "@playwright/test";
 import electronPath from "electron";
+import { createRuntimeFixture } from "./runtime-fixture.mjs";
 
 const desktopDirectory = fileURLToPath(new URL("../", import.meta.url));
 const mainEntry = fileURLToPath(new URL("../out/main/index.js", import.meta.url));
@@ -13,20 +14,33 @@ const mainEntry = fileURLToPath(new URL("../out/main/index.js", import.meta.url)
 async function createFixture(t) {
   await access(mainEntry);
   const directory = await mkdtemp(join(tmpdir(), "foina-desktop-"));
+  const runtime = createRuntimeFixture(join(directory, "runtime"));
   let app;
 
   async function close() {
-    if (app) {
-      await app.close();
-      app = undefined;
-    }
+    if (!app) return;
+
+    const desktopProcess = app.process();
+    await app.evaluate(({ app, BrowserWindow }) => {
+      setImmediate(() => {
+        for (const window of BrowserWindow.getAllWindows()) window.close();
+        if (process.platform === "darwin") app.quit();
+      });
+    });
+    // The Runtime can outlive the app and keep Playwright's launch streams open on Windows.
+    await expect.poll(() => desktopProcess.exitCode, { timeout: 10_000 }).toBe(0);
+    app = undefined;
   }
 
   t.after(async () => {
     try {
       await close();
     } finally {
-      await rm(directory, { recursive: true, force: true, maxRetries: 5 });
+      try {
+        await runtime.stop();
+      } finally {
+        await rm(directory, { recursive: true, force: true, maxRetries: 5 });
+      }
     }
   });
 
@@ -47,7 +61,7 @@ async function createFixture(t) {
     ].join("\n"),
   );
 
-  const env = { ...process.env };
+  const env = { ...process.env, FOINA_RUNTIME_DIRECTORY: runtime.directory };
   delete env.ELECTRON_RUN_AS_NODE;
   delete env.ELECTRON_RENDERER_URL;
 
@@ -57,6 +71,7 @@ async function createFixture(t) {
     missing,
     file,
     preferencesFile: join(userData, "preferences.json"),
+    runtime,
     close,
     async launch() {
       app = await _electron.launch({
@@ -100,10 +115,21 @@ function projectButton(window, path) {
   return window.getByRole("button", { name: basename(path), exact: true });
 }
 
-async function expectActiveProject(window, path) {
+async function expectExpandedProject(window, path) {
   const project = projectButton(window, path);
-  await expect(project).toHaveAttribute("aria-current", "true");
+  await expect(project).toHaveAttribute("aria-expanded", "true");
   await expect(project).toHaveAccessibleDescription(path);
+}
+
+function sessionButton(window, title) {
+  return window.getByTestId("session-row").and(window.getByRole("button", { name: title, exact: true }));
+}
+
+async function expectSidebarRowGap(above, below) {
+  await expect.poll(async () => {
+    const [upper, lower] = await Promise.all([above.boundingBox(), below.boundingBox()]);
+    return upper && lower ? lower.y - (upper.y + upper.height) : null;
+  }).toBeCloseTo(2);
 }
 
 async function selectSetting(window, setting, option) {
@@ -121,6 +147,8 @@ async function expectTheme(app, window, preference) {
 
 test("opens, cancels, retries, and switches workspaces from the built desktop app", async (t) => {
   const fixture = await createFixture(t);
+  const firstSession = await fixture.runtime.client.createSession(fixture.first, "First project session");
+  const secondSession = await fixture.runtime.client.createSession(fixture.second, "Second project session");
   const { app, window } = await fixture.launch();
   const addProject = window.getByTestId("sidebar-open");
   const toastRegion = window.getByTestId("toast-region");
@@ -161,10 +189,13 @@ test("opens, cancels, retries, and switches workspaces from the built desktop ap
   assert.notEqual(missingMessage.trim(), "");
 
   await respondToPicker(app, retry, fixture.first);
-  await expectActiveProject(window, fixture.first);
+  await expectExpandedProject(window, fixture.first);
   await expect(addProject).toBeFocused();
   await expect(alert).toHaveCount(0);
+  await expect(chat).toHaveCount(0);
+  await sessionButton(window, firstSession.title).press("Enter");
   await expect(chat).toHaveAttribute("aria-selected", "true");
+  await expect(window.getByTestId("session-id")).toHaveText(firstSession.id);
   await expect(editor).toBeVisible();
   await expect(firstProject).toHaveAttribute("data-open", "true");
   await window.getByRole("main").hover();
@@ -172,12 +203,13 @@ test("opens, cancels, retries, and switches workspaces from the built desktop ap
   await expect(window.getByRole("tooltip")).toHaveText(fixture.first);
 
   await respondToPicker(app, addProject, fixture.second);
-  await expectActiveProject(window, fixture.second);
+  await expectExpandedProject(window, fixture.second);
   await expect(firstProject).toHaveAttribute("data-open", "true");
   await expect(firstProject).not.toHaveAttribute("aria-current");
   await expect(secondProject).toHaveAttribute("data-open", "true");
+  await expect(window.getByTestId("session-id")).toHaveText(firstSession.id);
   await respondToPicker(app, addProject, null);
-  await expectActiveProject(window, fixture.second);
+  await expectExpandedProject(window, fixture.second);
   await expect(addProject).toBeFocused();
 
   const tabStrip = window.getByRole("tablist");
@@ -186,7 +218,7 @@ test("opens, cancels, retries, and switches workspaces from the built desktop ap
   await respondToPicker(app, addProject, fixture.file);
   await expect(alert).toBeVisible();
   await expect(alert).not.toHaveText(missingMessage);
-  await expectActiveProject(window, fixture.second);
+  await expectExpandedProject(window, fixture.second);
   assert.deepEqual(await tabStrip.boundingBox(), tabStripBounds);
   await expect
     .poll(() => folderToast.evaluate((toast) => {
@@ -203,7 +235,7 @@ test("opens, cancels, retries, and switches workspaces from the built desktop ap
   await expect(retry).toBeFocused();
 
   await respondToPicker(app, retry, `${fixture.second}${sep}.`);
-  await expectActiveProject(window, fixture.second);
+  await expectExpandedProject(window, fixture.second);
   await expect(alert).toHaveCount(0);
   await expect(addProject).toBeFocused();
   await expect(secondProject).toHaveCount(1);
@@ -213,18 +245,22 @@ test("opens, cancels, retries, and switches workspaces from the built desktop ap
   assert.deepEqual(finalState.openWorkspaces.map(({ path }) => path), [fixture.first, fixture.second]);
 
   await firstProject.press("Enter");
-  await expectActiveProject(window, fixture.first);
-  await expect(chat).toHaveAttribute("aria-selected", "true");
+  await expect(firstProject).toHaveAttribute("aria-expanded", "false");
+  await expect(editor).toHaveAttribute("aria-selected", "true");
   await expect(secondProject).toHaveAttribute("data-open", "true");
   await expect(secondProject).not.toHaveAttribute("aria-current");
 
-  await secondProject.press("Enter");
-  await expectActiveProject(window, fixture.second);
+  await firstProject.press("Enter");
+  await expectExpandedProject(window, fixture.first);
   await expect(editor).toHaveAttribute("aria-selected", "true");
+  await sessionButton(window, secondSession.title).press("Enter");
+  await expect(chat).toHaveAttribute("aria-selected", "true");
+  await expect(window.getByTestId("session-id")).toHaveText(secondSession.id);
 });
 
 test("restores saved projects, language, and theme behind an isolated preload", async (t) => {
   const fixture = await createFixture(t);
+  const session = await fixture.runtime.client.createSession(fixture.second, "Restored project session");
   const saved = [fixture.first, fixture.second].map((path, index) => ({
     id: `saved-${index + 1}`,
     name: basename(path),
@@ -250,7 +286,10 @@ test("restores saved projects, language, and theme behind an isolated preload", 
   }));
   assert.deepEqual(exposed, {
     require: "undefined",
-    members: ["getState", "openWorkspace", "pickWorkspace", "platform", "setLanguagePreference", "setThemePreference"],
+    members: [
+      "copySessionId", "getState", "listSessions", "openSession", "openWorkspace",
+      "pickWorkspace", "platform", "setLanguagePreference", "setThemePreference",
+    ],
   });
 
   const legacyState = await window.evaluate(() => window.foina.getState());
@@ -261,9 +300,10 @@ test("restores saved projects, language, and theme behind an isolated preload", 
   await expectTheme(app, window, "system");
 
   await projectButton(window, fixture.first).click();
-  await expectActiveProject(window, fixture.first);
+  await expectExpandedProject(window, fixture.first);
   await projectButton(window, fixture.second).click();
-  await expectActiveProject(window, fixture.second);
+  await expectExpandedProject(window, fixture.second);
+  await sessionButton(window, session.title).click();
 
   const editor = window.getByTestId("tab-editor");
   await editor.click();
@@ -304,7 +344,7 @@ test("restores saved projects, language, and theme behind an isolated preload", 
   await back.press("Enter");
   await expect(openSettings).toBeFocused();
   await expect(settingsSidebar).toHaveCount(0);
-  await expectActiveProject(window, fixture.second);
+  await expectExpandedProject(window, fixture.second);
   await expect(projectButton(window, fixture.first)).toHaveAttribute("data-open", "true");
   await expect(editor).toHaveAttribute("aria-selected", "true");
 
@@ -315,6 +355,7 @@ test("restores saved projects, language, and theme behind an isolated preload", 
   await expect(englishToast.getByTestId("retry-picker")).toHaveAccessibleName("Try again");
   const dismissEnglish = englishToast.getByTestId("dismiss-toast");
   await expect(dismissEnglish).toHaveAccessibleName("Dismiss notification");
+  await expect(dismissEnglish).not.toHaveAttribute("aria-label");
   await dismissEnglish.press("Enter");
   await expect(englishToast).toHaveCount(0);
   await expect(window.getByTestId("sidebar-open")).toBeFocused();
@@ -377,9 +418,186 @@ test("restores saved projects, language, and theme behind an isolated preload", 
   await restoredBack.press("Enter");
   await expect(settings).toBeFocused();
   await firstProject.press("Enter");
-  await expectActiveProject(restarted.window, fixture.first);
+  await expectExpandedProject(restarted.window, fixture.first);
   await expect(firstProject).toHaveAttribute("data-open", "true");
   await expect(secondProject).not.toHaveAttribute("data-open");
+});
+
+test("selects project Sessions and reconnects to them from a new desktop window", { timeout: 45_000 }, async (t) => {
+  const fixture = await createFixture(t);
+  const { observer } = fixture.runtime;
+  await writeFile(fixture.preferencesFile, JSON.stringify({
+    version: 1,
+    languagePreference: "en",
+    recentWorkspaces: [fixture.first, fixture.second].map((path, index) => ({
+      id: `saved-${index + 1}`,
+      name: basename(path),
+      path,
+    })),
+  }));
+  const { app, window } = await fixture.launch();
+  const addProject = window.getByTestId("sidebar-open");
+  const firstProject = projectButton(window, fixture.first);
+  const secondProject = projectButton(window, fixture.second);
+  const firstBranch = window.getByRole("group", { name: `Sessions in ${basename(fixture.first)}`, exact: true });
+  const secondBranch = window.getByRole("group", { name: `Sessions in ${basename(fixture.second)}`, exact: true });
+  const sessionId = window.getByTestId("session-id");
+  await assert.rejects(observer.connect(), { code: "unavailable" });
+  await expectSidebarRowGap(firstProject, secondProject);
+
+  await respondToPicker(app, addProject, fixture.first);
+  const emptyAction = firstProject.locator("..").getByTestId("new-session");
+  await expect(emptyAction).toBeEnabled();
+  await expect(addProject).toHaveAccessibleName("Add project");
+  await expect(emptyAction).toHaveAccessibleName("New session");
+  await expect(addProject).not.toHaveAttribute("aria-label");
+  await expect(emptyAction).not.toHaveAttribute("aria-label");
+  await expect(firstProject.locator("svg")).toHaveCount(1);
+  await expect(emptyAction.locator("svg")).toHaveCount(1);
+
+  const addBounds = await addProject.boundingBox();
+  const newBounds = await emptyAction.boundingBox();
+  const projectBounds = await firstProject.boundingBox();
+  assert(addBounds && newBounds && projectBounds);
+  assert(Math.abs(addBounds.x - newBounds.x) < 1, "The add and new actions share a column");
+  assert.equal(newBounds.width, addBounds.width);
+  assert.equal(newBounds.height, addBounds.height);
+  assert(Math.abs(newBounds.y + newBounds.height / 2 - projectBounds.y - projectBounds.height / 2) < 1,
+    "The new action is centered on the project row");
+
+  await firstProject.hover();
+  const hoverRow = firstProject.locator("..");
+  await expect(hoverRow).not.toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
+  const hoverColor = await hoverRow.evaluate((row) => getComputedStyle(row).backgroundColor);
+  await emptyAction.hover();
+  await expect(hoverRow).toHaveCSS("background-color", hoverColor);
+  const { right, left, gutterStart, gutterEnd } = await hoverRow.evaluate((row) => {
+    const bounds = row.getBoundingClientRect();
+    const rail = row.closest("aside").getBoundingClientRect();
+    return {
+      left: bounds.left,
+      right: bounds.right,
+      gutterStart: bounds.left - rail.left,
+      gutterEnd: rail.right - bounds.right,
+    };
+  });
+  assert(newBounds.x >= left && newBounds.x + newBounds.width <= right,
+    "The new action stays inside the project hover background");
+  assert(gutterStart > 0 && Math.abs(gutterStart - gutterEnd) < 1,
+    "The project hover background has equal sidebar gutters");
+  await window.getByRole("main").hover();
+
+  await firstProject.press("Tab");
+  await expect(emptyAction.and(window.locator(":focus-visible"))).toBeFocused();
+  await expect(window.getByRole("tooltip").filter({ hasText: "New session" })).toBeVisible();
+  await expect.poll(async () => {
+    try {
+      return await observer.listSessions(fixture.first);
+    } catch (error) {
+      if (error.code !== "unavailable") throw error;
+      return null;
+    }
+  }, { timeout: 12_000 }).toEqual([]);
+  await expectSidebarRowGap(firstProject, secondProject);
+  const identity = await observer.connect();
+
+  await emptyAction.press("Enter");
+  await expect(window.getByTestId("session-draft")).toBeVisible();
+  await expect(sessionId).toHaveCount(0);
+  await expect(firstBranch.getByTestId("session-row")).toHaveCount(0);
+  assert.deepEqual(await observer.listSessions(fixture.first), []);
+
+  // The first prompt materializes a draft in #4. Seed saved Sessions through the shared interface.
+  const alpha = await observer.createSession(fixture.first, "Session alpha");
+  const beta = await observer.createSession(fixture.first, "Session beta");
+  const other = await observer.createSession(fixture.second, "Other project session");
+  await firstProject.press("Enter");
+  await expect(firstProject).toHaveAttribute("aria-expanded", "false");
+  await expect(firstProject.locator("svg")).toHaveCount(1);
+  await firstProject.hover();
+  await expect(emptyAction).toHaveCSS("opacity", "1");
+  await firstProject.press("Enter");
+  await expect(firstBranch.getByTestId("session-row")).toHaveCount(2);
+  await expect(window.getByTestId("session-draft")).toBeVisible();
+
+  const alphaRow = sessionButton(window, alpha.title);
+  const betaRow = sessionButton(window, beta.title);
+  await expectSidebarRowGap(firstProject, betaRow);
+  await expectSidebarRowGap(betaRow, alphaRow);
+  await expectSidebarRowGap(alphaRow, secondProject);
+  await alphaRow.press("Enter");
+  await expect(alphaRow).toHaveAttribute("aria-current", "true");
+  await expect(betaRow).not.toHaveAttribute("aria-current");
+  await expect(sessionId).toHaveText(alpha.id);
+  await betaRow.press("Enter");
+  await expect(betaRow).toHaveAttribute("aria-current", "true");
+  await expect(alphaRow).not.toHaveAttribute("aria-current");
+  await expect(sessionId).toHaveText(beta.id);
+
+  await app.evaluate(({ clipboard }) => {
+    clipboard.writeText = (text) => { globalThis.foinaTestClipboardText = text; };
+  });
+  const copy = window.getByRole("button", { name: "Copy session ID", exact: true });
+  await expect(copy).not.toHaveAttribute("aria-label");
+  await copy.press("Enter");
+  await expect.poll(() => app.evaluate(() => globalThis.foinaTestClipboardText)).toBe(beta.id);
+  await expect(window.getByTestId("session-copy-status")).toHaveText("Session ID copied.");
+
+  await respondToPicker(app, addProject, fixture.second);
+  await expect(secondBranch.getByTestId("session-row")).toHaveCount(1);
+  await expect(firstBranch.getByTestId("session-row")).toHaveCount(2);
+  await expect(sessionId).toHaveText(beta.id);
+  const otherRow = sessionButton(window, other.title);
+  await otherRow.press("Enter");
+  await expect(otherRow).toHaveAttribute("aria-current", "true");
+  await expect(betaRow).not.toHaveAttribute("aria-current");
+  await expect(sessionId).toHaveText(other.id);
+  await expect(secondBranch.getByTestId("session-row")).toHaveAccessibleName(other.title);
+
+  const firstWorkspaceId = await window.evaluate(async (path) => {
+    const state = await window.foina.getState();
+    return state.openWorkspaces.find((workspace) => workspace.path === path)?.id;
+  }, fixture.first);
+  assert(firstWorkspaceId);
+  await assert.rejects(
+    window.evaluate(([workspaceId, id]) => window.foina.copySessionId(workspaceId, id), [firstWorkspaceId, other.id]),
+    /SESSION_NOT_FOUND_IN_WORKSPACE/,
+  );
+  assert.equal(await app.evaluate(() => globalThis.foinaTestClipboardText), beta.id);
+
+  await alphaRow.press("Enter");
+  await expect(alphaRow).toHaveAttribute("aria-current", "true");
+  await expect(sessionId).toHaveText(alpha.id);
+  await firstProject.press("Enter");
+  await expect(firstBranch).toHaveCount(0);
+  await expect(sessionId).toHaveText(alpha.id);
+  await fixture.close();
+
+  assert.deepEqual(await observer.connect(), identity);
+  const reopened = (await fixture.launch()).window;
+  await expect(reopened.getByTestId("session-row")).toHaveCount(0);
+  await expect(reopened.getByTestId("tab-chat")).toHaveCount(0);
+  const reopenedProject = projectButton(reopened, fixture.first);
+  await expect(reopenedProject).toHaveAttribute("aria-expanded", "false");
+  await reopenedProject.hover();
+  const reopenedNewSession = reopenedProject.locator("..").getByTestId("new-session");
+  await reopenedNewSession.click();
+  await expect(reopened.getByTestId("session-draft")).toBeVisible();
+  await expect(reopenedProject).toHaveAttribute("aria-expanded", "false");
+  await expect(reopened.getByTestId("session-row")).toHaveCount(0);
+  const restoredSessions = await observer.listSessions(fixture.first);
+  assert.deepEqual(new Set(restoredSessions.map(({ id }) => id)), new Set([alpha.id, beta.id]));
+
+  await reopenedProject.press("Enter");
+
+  const reopenedAlpha = sessionButton(reopened, alpha.title);
+  await expect(reopenedAlpha).toHaveCount(1);
+  await expect(reopenedAlpha).not.toHaveAttribute("aria-current");
+  await reopenedAlpha.press("Enter");
+  await expect(reopenedAlpha).toHaveAttribute("aria-current", "true");
+  await expect(reopened.getByTestId("session-id")).toHaveText(alpha.id);
+  assert.deepEqual(await observer.connect(), identity);
+  assert.equal((await observer.listSessions(fixture.first)).filter(({ id }) => id === alpha.id).length, 1);
 });
 
 test("keeps a malformed preferences file intact while work continues in memory", async (t) => {
@@ -394,7 +612,7 @@ test("keeps a malformed preferences file intact while work continues in memory",
   assert.equal(initialState.storageError, "read");
 
   await respondToPicker(app, window.getByTestId("sidebar-open"), fixture.first);
-  await expectActiveProject(window, fixture.first);
+  await expectExpandedProject(window, fixture.first);
   await window.getByTestId("settings-open").click();
   await selectSetting(window, "language", "English");
   await expect(warning).toBeVisible();

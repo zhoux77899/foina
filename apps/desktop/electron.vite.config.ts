@@ -1,3 +1,4 @@
+import { fileURLToPath } from "node:url";
 import tailwindcss from "@tailwindcss/vite";
 import react from "@vitejs/plugin-react";
 import { defineConfig } from "electron-vite";
@@ -30,7 +31,17 @@ const rendererPolicy: Plugin = {
 };
 
 export default defineConfig({
-  main: {},
+  main: {
+    build: {
+      rolldownOptions: {
+        input: {
+          index: fileURLToPath(new URL("./src/main/index.ts", import.meta.url)),
+          runtime: fileURLToPath(new URL("../../packages/runtime/src/worker.ts", import.meta.url)),
+          "runtime-client": fileURLToPath(new URL("../../packages/runtime/src/client.ts", import.meta.url)),
+        },
+      },
+    },
+  },
   preload: {},
   renderer: {
     plugins: [react(), tailwindcss(), rendererPolicy],

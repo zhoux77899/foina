@@ -1,5 +1,6 @@
 import { twMerge } from "tailwind-merge";
 import type { ButtonHTMLAttributes, ComponentType, ReactNode, Ref } from "react";
+import { Tooltip } from "./tooltip";
 
 // Adapted from https://www.boardui.com/r/button.json and
 // https://www.boardui.com/r/icon-button.json. See LICENSE.
@@ -23,20 +24,25 @@ export function Button({ children, className, type = "button", ref, ...props }: 
   );
 }
 
-interface IconButtonProps extends Omit<BoardButtonProps, "children"> {
+interface IconButtonProps extends Omit<BoardButtonProps, "children" | "aria-label"> {
   icon: IconComponent;
-  "aria-label": string;
+  label: string;
 }
 
-export function IconButton({ icon: Icon, className, type = "button", ref, ...props }: IconButtonProps) {
+export function IconButton({ icon: Icon, label, className, type = "button", ref, ...props }: IconButtonProps) {
   return (
-    <button
-      ref={ref}
-      type={type}
-      className={twMerge("relative inline-flex shrink-0 items-center justify-center select-none cursor-pointer", className)}
-      {...props}
-    >
-      <Icon className="shrink-0" aria-hidden />
-    </button>
+    <Tooltip trigger={(
+      <button
+        ref={ref}
+        type={type}
+        className={twMerge("relative inline-flex shrink-0 items-center justify-center select-none cursor-pointer", className)}
+        {...props}
+      >
+        <Icon className="shrink-0" aria-hidden />
+        <span className="sr-only">{label}</span>
+      </button>
+    )}>
+      {label}
+    </Tooltip>
   );
 }
