@@ -11,7 +11,7 @@ export function SettingsSidebar({ messages, back, backRef }: {
   backRef: Ref<HTMLButtonElement>;
 }) {
   return (
-    <aside className="settings-rail" aria-label={messages.settings} data-testid="settings-sidebar">
+    <aside className="settings-rail" aria-labelledby="settings-heading" data-testid="settings-sidebar">
       <Button className="action settings-back" data-testid="settings-back" ref={backRef} onClick={back}>
         <span className="action-content"><BackGlyph />{messages.back}</span>
       </Button>
@@ -28,7 +28,8 @@ export function Settings({ messages, languagePreference, themePreference, busy, 
   changeTheme: (preference: ThemePreference) => void;
 }) {
   return (
-    <main className="surface settings" aria-label={messages.settings} data-testid="settings-page">
+    <main className="surface settings" aria-labelledby="settings-heading" data-testid="settings-page">
+      <h1 className="sr-only" id="settings-heading">{messages.settings}</h1>
       <div className="settings-content">
         <div className="settings-sheet">
           <div className="setting-row">

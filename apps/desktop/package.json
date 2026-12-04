@@ -13,7 +13,7 @@
     "start": "electron-vite preview",
     "typecheck": "tsc --noEmit",
     "build": "electron-vite build",
-    "test": "node --test tests/desktop.test.mjs"
+    "test": "node --test tests/runtime.test.mjs tests/desktop.test.mjs"
   },
   "dependencies": {
     "@hugeicons/core-free-icons": "^4.4.0",

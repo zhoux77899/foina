@@ -2,12 +2,12 @@
   "name": "foina",
   "private": true,
   "packageManager": "bun@1.4.5",
-  "workspaces": ["apps/desktop"],
+  "workspaces": ["apps/desktop", "packages/runtime"],
   "scripts": {
     "setup:desktop": "bun --filter @foina/desktop setup",
     "dev": "bun --filter @foina/desktop dev",
     "start": "bun --filter @foina/desktop start",
-    "typecheck": "bun --filter @foina/desktop typecheck",
+    "typecheck": "bun --filter '@foina/*' typecheck",
     "build": "bun --filter @foina/desktop build",
     "test": "bun run build && bun --filter @foina/desktop test"
   }

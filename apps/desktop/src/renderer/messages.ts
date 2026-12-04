@@ -8,6 +8,17 @@ export interface Messages {
   workspace: string;
   chat: string;
   editor: string;
+  projectSessions: (name: string) => string;
+  newSession: string;
+  loadingSessions: string;
+  sessionListError: string;
+  openingSession: string;
+  sessionOpenError: string;
+  sessionId: string;
+  copy: string;
+  copySessionId: string;
+  sessionIdCopied: string;
+  sessionCopyError: string;
   language: string;
   theme: string;
   lightTheme: string;
@@ -34,6 +45,17 @@ export const catalogs: Record<AppLanguage, Messages> = {
     workspace: "Workspace",
     chat: "Chat",
     editor: "Editor",
+    projectSessions: (name) => `Sessions in ${name}`,
+    newSession: "New session",
+    loadingSessions: "Loading sessions…",
+    sessionListError: "Could not load sessions.",
+    openingSession: "Opening session…",
+    sessionOpenError: "Could not open the session.",
+    sessionId: "Session ID",
+    copy: "Copy",
+    copySessionId: "Copy session ID",
+    sessionIdCopied: "Session ID copied.",
+    sessionCopyError: "Could not copy the session ID.",
     language: "Language",
     theme: "Theme",
     lightTheme: "Light",
@@ -67,6 +89,17 @@ export const catalogs: Record<AppLanguage, Messages> = {
     workspace: "工作区",
     chat: "对话",
     editor: "编辑器",
+    projectSessions: (name) => `${name}的会话`,
+    newSession: "新建会话",
+    loadingSessions: "正在加载会话…",
+    sessionListError: "无法加载会话。",
+    openingSession: "正在打开会话…",
+    sessionOpenError: "无法打开该会话。",
+    sessionId: "会话 ID",
+    copy: "复制",
+    copySessionId: "复制会话 ID",
+    sessionIdCopied: "已复制会话 ID。",
+    sessionCopyError: "无法复制会话 ID。",
     language: "语言",
     theme: "主题",
     lightTheme: "浅色",

@@ -9,6 +9,7 @@
 
 - Avoid unnecessary secondary labels and descriptions. Let the layout do the explaining.
 - Use message catalogs for all app-authored UI text, including accessible names and error messages.
+- Replace app-authored `aria-label` with localized tooltips on actions, using visible or visually hidden text for the accessible name. Use `aria-labelledby` for named groups and landmarks.
 
 ## Agent skills
 

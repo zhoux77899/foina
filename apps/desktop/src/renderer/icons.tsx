@@ -5,6 +5,7 @@ import {
   ArrowLeft01Icon,
   BubbleChatIcon,
   Cancel01Icon,
+  Copy01Icon,
   FolderClosedIcon,
   FolderOpenIcon,
   Layout01Icon,
@@ -43,8 +44,12 @@ export function DismissGlyph() {
   return <Glyph icon={Cancel01Icon} />;
 }
 
-export function DownGlyph() {
-  return <Glyph icon={ArrowDown01Icon} />;
+export function DownGlyph(props: IconProps) {
+  return <Glyph icon={ArrowDown01Icon} {...props} />;
+}
+
+export function CopyGlyph() {
+  return <Glyph icon={Copy01Icon} />;
 }
 
 export function ChatGlyph() {

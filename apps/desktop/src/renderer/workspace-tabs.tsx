@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef, useState, type CSSProperties } from "react";
+import { useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { Tab, TabList, TabPanel, Tabs } from "./board-ui/tabs";
 import { ChatGlyph, EditorGlyph } from "./icons";
@@ -68,10 +68,12 @@ function measureContour(frame: HTMLElement, strip: HTMLElement, active: HTMLElem
   };
 }
 
-export function WorkspaceTabs({ messages, pane, setPane }: {
+export function WorkspaceTabs({ messages, labelId, pane, setPane, chatContent }: {
   messages: Messages;
+  labelId: string;
   pane: Pane;
   setPane: (pane: Pane) => void;
+  chatContent: ReactNode;
 }) {
   const hostRef = useRef<HTMLDivElement>(null);
   const [contour, setContour] = useState<TabContour | null>(null);
@@ -138,7 +140,7 @@ export function WorkspaceTabs({ messages, pane, setPane }: {
       <Tabs className="workspace-tab-group" selectedKey={pane} onSelectionChange={(key) => {
         if (key === "chat" || key === "editor") setPane(key);
       }}>
-        <TabList aria-label={messages.workspace} className="workspace-tab-strip">
+        <TabList aria-labelledby={labelId} className="workspace-tab-strip">
           {panes.map(({ id, Icon }) => (
             <Tab key={id} id={id} data-testid={`tab-${id}`}>
               <span className="tab-label"><Icon />{messages[id]}</span>
@@ -147,7 +149,9 @@ export function WorkspaceTabs({ messages, pane, setPane }: {
         </TabList>
         {panes.map(({ id }) => (
           <TabPanel key={id} id={id} className="workspace-tab-panel">
-            <div className="pane-canvas" data-testid={`pane-${id}`} />
+            <div className="pane-canvas" data-testid={`pane-${id}`}>
+              {id === "chat" ? chatContent : null}
+            </div>
           </TabPanel>
         ))}
       </Tabs>

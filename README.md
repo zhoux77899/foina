@@ -5,7 +5,7 @@
   <img src="apps/desktop/resources/foina.png" width="64" height="64" alt="Foina leaping stone marten">
 </picture>
 
-Foina is an independent agent harness for developers, named after the stone marten (*Martes foina*). Its desktop app opens local workspaces and lets you switch between them.
+Foina is an independent agent harness for developers, named after the stone marten (*Martes foina*). Its desktop app opens local workspaces and lets you browse their Sessions.
 
 ## Run the desktop app
 
@@ -17,15 +17,15 @@ bun run setup:desktop
 bun run dev
 ```
 
-`bun run setup:desktop` downloads the Electron binary. You can launch the app without starting the Foina Runtime or configuring model credentials.
+`bun run setup:desktop` downloads the Electron binary. The app connects to the local Foina Runtime when you open your first project. Browsing Sessions requires no model credentials.
 
-Choose **Add project** in the sidebar and pick a folder. To switch workspaces, select an open project in the sidebar. Foina returns you to the tab you last used in that project. Hover over a project name or focus it with the keyboard to see its full path.
+Choose **Add project** in the sidebar and pick a folder. Select a project name to expand or collapse its Sessions. You can expand several projects at once. Select an existing Session to open it, then use **Copy session ID** to copy its full ID. Use the **New session** plus button beside a project name to open a blank draft. Sending from a draft will be available in a later release. Hover over a project name or focus it with the keyboard to see its full path.
 
-Projects stay open until you quit. On your next launch, Foina shows the saved project list. Open **Settings** from the sidebar to set the theme and display language. Both preferences carry over when you restart.
+On your next launch, expand a saved project and select a Session to reopen it. Open **Settings** from the sidebar to set the theme and display language. Both preferences carry over when you restart.
 
 ## Verify the desktop app
 
-After setup, run these checks from the repository root. The tests launch Electron with a temporary profile and simulate folder choices. They run offline and need no model.
+After setup, run these checks from the repository root. The tests use isolated Runtime directories, exercise independent Runtime clients, and launch Electron with a temporary profile and simulated folder choices. They run offline and need no model.
 
 ```sh
 bun run typecheck
@@ -36,7 +36,7 @@ For just the build step, run `bun run build`. To try the native folder picker, l
 
 ## Architecture
 
-The desktop app and planned CLI will share a Foina Runtime. The Runtime will run the agent loop, authorize and execute tools, and manage the Session and Run lifecycle. A Foina adapter will use Pi's `pi-ai` for model access and streaming. The CLI can use `pi-tui` for its terminal interface. [Pi upstream](https://github.com/earendil-works/pi)
+The local Foina Runtime owns Session storage and stays running after the desktop closes. The desktop and planned CLI use the same Foina application interface for Session operations. The Runtime will also run the agent loop, authorize tools, and manage Runs. A Foina adapter will use Pi's `pi-ai` for model access and streaming. [Local Runtime and Session storage](docs/adr/0001-local-runtime-and-session-storage.md) · [Pi upstream](https://github.com/earendil-works/pi)
 
 ## Contributing
 

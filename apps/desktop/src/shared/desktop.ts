@@ -1,3 +1,5 @@
+import type { Session } from '../../../../packages/runtime/src/client'
+
 export type AppLanguage = 'en' | 'zh-Hans'
 export type LanguagePreference = 'system' | AppLanguage
 export type ThemePreference = 'system' | 'light' | 'dark'
@@ -33,11 +35,16 @@ export type WorkspaceOpenResult =
   | { status: 'canceled' }
   | { status: 'failed'; reason: WorkspaceOpenFailure }
 
+export type SessionSummary = Pick<Session, 'id' | 'title' | 'createdAt'>
+
 export interface DesktopBridge {
   readonly platform: DesktopPlatform
   getState(): Promise<DesktopState>
   pickWorkspace(): Promise<WorkspaceOpenResult>
   openWorkspace(id: string): Promise<WorkspaceOpenResult>
+  listSessions(workspaceId: string): Promise<SessionSummary[]>
+  openSession(workspaceId: string, sessionId: string): Promise<SessionSummary>
+  copySessionId(workspaceId: string, sessionId: string): Promise<void>
   setLanguagePreference(preference: LanguagePreference): Promise<DesktopState>
   setThemePreference(preference: ThemePreference): Promise<DesktopState>
 }
@@ -52,6 +59,9 @@ export const desktopChannel = {
   getState: 'desktop:get-state',
   pickWorkspace: 'desktop:pick-workspace',
   openWorkspace: 'desktop:open-workspace',
+  listSessions: 'desktop:list-sessions',
+  openSession: 'desktop:open-session',
+  copySessionId: 'desktop:copy-session-id',
   setLanguagePreference: 'desktop:set-language-preference',
   setThemePreference: 'desktop:set-theme-preference',
 } as const
