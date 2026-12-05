@@ -1,5 +1,5 @@
-import { contextBridge, ipcRenderer } from 'electron'
-import { desktopChannel, type DesktopBridge } from '../shared/desktop'
+import { contextBridge, ipcRenderer, type IpcRendererEvent } from 'electron'
+import { desktopChannel, type DesktopBridge, type DesktopConversationEvent } from '../shared/desktop'
 
 const bridge: DesktopBridge = {
   platform: process.platform === 'win32' || process.platform === 'darwin' ? process.platform : 'other',
@@ -11,6 +11,22 @@ const bridge: DesktopBridge = {
     ipcRenderer.invoke(desktopChannel.openSession, workspaceId, sessionId),
   copySessionId: (workspaceId, sessionId) =>
     ipcRenderer.invoke(desktopChannel.copySessionId, workspaceId, sessionId),
+  submitPrompt: (input) => ipcRenderer.invoke(desktopChannel.submitPrompt, input),
+  startObservation: (workspaceId, sessionId, observationId) =>
+    ipcRenderer.invoke(desktopChannel.startObservation, workspaceId, sessionId, observationId),
+  stopObservation: (observationId) => ipcRenderer.invoke(desktopChannel.stopObservation, observationId),
+  onConversation: (listener) => {
+    const receive = (_event: IpcRendererEvent, message: DesktopConversationEvent) => listener(message)
+    ipcRenderer.on(desktopChannel.conversation, receive)
+    return () => ipcRenderer.removeListener(desktopChannel.conversation, receive)
+  },
+  cancelRun: (workspaceId, sessionId, runId) =>
+    ipcRenderer.invoke(desktopChannel.cancelRun, workspaceId, sessionId, runId),
+  setSessionModel: (workspaceId, sessionId, model) =>
+    ipcRenderer.invoke(desktopChannel.setSessionModel, workspaceId, sessionId, model),
+  modelCommand: (command) => ipcRenderer.invoke(desktopChannel.modelCommand, command),
+  exportConversation: (workspaceId, sessionId) =>
+    ipcRenderer.invoke(desktopChannel.exportConversation, workspaceId, sessionId),
   setLanguagePreference: (preference) =>
     ipcRenderer.invoke(desktopChannel.setLanguagePreference, preference),
   setThemePreference: (preference) =>

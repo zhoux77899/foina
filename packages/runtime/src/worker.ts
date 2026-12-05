@@ -1,15 +1,73 @@
 import { randomUUID } from 'node:crypto'
 import { once } from 'node:events'
 import { createServer, type Socket } from 'node:net'
-import { publishDiscovery, requirePrivateDirectory, reserveEndpoint } from './discovery'
 import {
-  createPeer, isRecord, isSecret, matchesProof, newSecret, proof, protocolVersion,
-  RuntimeError, successResult, type RuntimeIdentity,
+  defaultConfigurationDirectory, defaultRuntimeDirectory, existingLegacyRuntimeDirectory, migrateLegacySessions,
+  publishDiscovery, requirePrivateDirectory, reserveEndpoint,
+} from './discovery'
+import type { ConversationEvent, ModelService } from './conversation'
+import { openConversationStore } from './conversation-store'
+import { createModelService } from './models'
+import {
+  commandSocketTimeout, conversationProtocolVersion, createPeer, encodeFrame, isRecord, isSecret, matchesProof,
+  newSecret, proof, protocolVersion, RuntimeError, successResult, type RuntimeIdentity,
 } from './protocol'
+import { createRunService } from './run-service'
 import { acquireRuntimeOwner, openSessionStore, readCommand } from './sessions'
+
+type RunService = ReturnType<typeof createRunService>
+
+async function observeConversation(
+  socket: Socket, peer: ReturnType<typeof createPeer>, runs: RunService, sessionId: string,
+) {
+  if (socket.destroyed) return
+  let tail = Promise.resolve()
+  let pendingEvents = 0
+  let pendingBytes = 0
+
+  function enqueue(event: ConversationEvent) {
+    if (socket.destroyed) return
+    let frame: string
+    try {
+      frame = encodeFrame(successResult(event))
+    } catch {
+      socket.destroy()
+      return
+    }
+    const bytes = Buffer.byteLength(frame)
+    pendingEvents += 1
+    pendingBytes += bytes
+    if (pendingEvents > 512 || pendingBytes > 8 * 1024 * 1024) {
+      socket.destroy()
+      return
+    }
+    tail = tail.then(async () => {
+      if (!socket.destroyed) await peer.sendFrame(frame)
+      pendingEvents -= 1
+      pendingBytes -= bytes
+    }).catch(() => { socket.destroy() })
+  }
+
+  const { snapshot, unsubscribe } = runs.observe(sessionId, enqueue)
+  const closed = new Promise<void>((resolve) => socket.once('close', resolve))
+  try {
+    const { session, model, sequence, messages, runs: history } = snapshot
+    tail = (async () => {
+      await peer.send(successResult({ type: 'snapshot', model, sequence }))
+      await peer.send(successResult(session))
+      for (const message of messages) await peer.send(successResult({ type: 'snapshot-message', message }))
+      for (const run of history) await peer.send(successResult({ type: 'snapshot-run', run }))
+      await peer.send(successResult({ type: 'snapshot-end' }))
+    })().catch(() => { socket.destroy() })
+    await closed
+  } finally {
+    unsubscribe()
+  }
+}
 
 async function handleConnection(
   socket: Socket, token: string, identity: RuntimeIdentity, sessions: ReturnType<typeof openSessionStore>,
+  runs: RunService, models: ModelService,
 ): Promise<void> {
   const peer = createPeer(socket)
   try {
@@ -28,9 +86,10 @@ async function handleConnection(
     }
     try {
       const command = readCommand(message.request)
+      socket.setTimeout(commandSocketTimeout(command))
       switch (command.command) {
         case 'identity':
-          await peer.send(successResult(identity))
+          await peer.send(successResult({ ...identity, conversationVersion: conversationProtocolVersion }))
           break
         case 'list-sessions':
           for (const session of await sessions.listSessions(command.workspacePath)) {
@@ -43,6 +102,30 @@ async function handleConnection(
           break
         case 'open-session':
           await peer.send(successResult(sessions.openSession(command.id)))
+          break
+        case 'submit-prompt': {
+          const result = await runs.submit(command.input)
+          if (result.status === 'accepted') {
+            const { session, ...submitted } = result
+            await peer.send(successResult(submitted))
+            await peer.send(successResult(session))
+          } else {
+            await peer.send(successResult(result))
+          }
+          break
+        }
+        case 'observe-conversation':
+          await observeConversation(socket, peer, runs, command.sessionId)
+          break
+        case 'cancel-run':
+          await peer.send(successResult(runs.cancel(command.sessionId, command.runId)))
+          break
+        case 'set-session-model':
+          runs.setModel(command.sessionId, command.model)
+          await peer.send(successResult(null))
+          break
+        case 'model':
+          await peer.send(successResult(await models.execute(command.input)))
           break
       }
     } catch (error) {
@@ -60,30 +143,57 @@ async function runRuntime(directory: string): Promise<void> {
   const owner = acquireRuntimeOwner(directory)
   if (!owner) return
 
+  let legacyOwner: ReturnType<typeof acquireRuntimeOwner> = null
   try {
+    const defaultDirectory = directory === defaultRuntimeDirectory()
+    const legacy = defaultDirectory ? await existingLegacyRuntimeDirectory() : undefined
+    if (legacy) {
+      legacyOwner = acquireRuntimeOwner(legacy)
+      if (!legacyOwner) return
+      await migrateLegacySessions(directory, legacy)
+    }
     const address = await reserveEndpoint()
     try {
       const sessions = openSessionStore(directory)
       try {
+        const models = createModelService(directory, {
+          configurationDirectory: defaultDirectory ? defaultConfigurationDirectory() : directory,
+        })
+        const runs = createRunService(openConversationStore(sessions), models)
         const identity = { id: randomUUID(), pid: process.pid }
         const token = newSecret()
-        const server = createServer((socket) => { void handleConnection(socket, token, identity, sessions) })
+        const connections = new Set<Socket>()
+        const server = createServer((socket) => {
+          connections.add(socket)
+          socket.once('close', () => connections.delete(socket))
+          void handleConnection(socket, token, identity, sessions, runs, models)
+        })
+        const disconnect = () => {
+          runs.close()
+          models.dispose()
+          for (const socket of connections) socket.destroy()
+        }
         const listening = once(server, 'listening')
         server.listen(address.endpoint)
         try {
           await listening
           await publishDiscovery(directory, { version: protocolVersion, endpoint: address.endpoint, token })
           await new Promise<void>((resolve, reject) => {
-            const stop = () => server.close((error) => error ? reject(error) : resolve())
+            const stop = () => {
+              disconnect()
+              server.close()
+            }
             process.once('SIGINT', stop)
             process.once('SIGTERM', stop)
             server.once('close', () => {
               process.off('SIGINT', stop)
               process.off('SIGTERM', stop)
+              resolve()
             })
             server.once('error', reject)
           })
         } finally {
+          disconnect()
           if (server.listening) await new Promise<void>((resolve) => server.close(() => resolve()))
         }
       } finally {
@@ -93,6 +203,7 @@ async function runRuntime(directory: string): Promise<void> {
       await address.dispose()
     }
   } finally {
+    legacyOwner?.close()
     owner.close()
   }
 }

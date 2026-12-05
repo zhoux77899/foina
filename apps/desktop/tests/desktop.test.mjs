@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { access, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, join, sep } from "node:path";
+import { createServer } from "node:http";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { _electron, expect } from "@playwright/test";
@@ -145,6 +146,225 @@ async function expectTheme(app, window, preference) {
   await expect.poll(() => window.evaluate(() => matchMedia("(prefers-color-scheme: dark)").matches)).toBe(isDark);
 }
 
+async function createConversationProvider(t) {
+  const pending = new Map();
+  const requests = [];
+  const credential = "foina-fixture-credential-marker";
+  const chunk = { id: "chatcmpl-fixture", model: "deterministic-model", object: "chat.completion.chunk", created: 1 };
+
+  function startReply(response) {
+    response.writeHead(200, { "content-type": "text/event-stream" });
+    return {
+      delta(content) {
+        if (!response.destroyed) response.write(`data: ${JSON.stringify({
+          ...chunk, choices: [{ index: 0, delta: { role: "assistant", content }, finish_reason: null }],
+        })}\n\n`);
+      },
+      finish() {
+        if (response.destroyed) return;
+        response.end(`data: ${JSON.stringify({
+          ...chunk, choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+        })}\n\ndata: [DONE]\n\n`);
+      },
+    };
+  }
+
+  const server = createServer(async (request, response) => {
+    try {
+      if (request.url !== "/v1/chat/completions") {
+        response.writeHead(404).end();
+        return;
+      }
+      const buffers = [];
+      for await (const data of request) buffers.push(data);
+      const { messages } = JSON.parse(Buffer.concat(buffers).toString("utf8"));
+      requests.push(messages);
+      const prompt = messages.at(-1).content;
+      if (prompt === "Try the repaired connection" && request.headers.authorization !== `Bearer ${credential}`) {
+        response.writeHead(401).end(credential);
+        return;
+      }
+      const reply = startReply(response);
+      if (prompt.startsWith("Write a short title")) {
+        pending.set("title", reply);
+      } else if (prompt === "Remember the word cedar") {
+        reply.delta("I remember");
+        pending.set("opening", reply);
+      } else if (prompt === "What word did I give you?") {
+        const contextMatches = messages.some(({ role, content }) => role === "user" && content === "Remember the word cedar")
+          && messages.some(({ role, content }) => role === "assistant" && content === "I remember cedar.");
+        reply.delta(contextMatches ? "The word was cedar." : "Context missing");
+        reply.finish();
+      } else if (prompt === "Stop this reply") {
+        reply.delta("Retained partial reply");
+        pending.set("cancel", reply);
+      } else if (prompt === "Try the repaired connection") {
+        reply.delta("Connection restored.");
+        reply.finish();
+      } else {
+        reply.delta("Unexpected prompt");
+        reply.finish();
+      }
+    } catch {
+      response.destroy();
+    }
+  });
+
+  await new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", resolve);
+  });
+  t.after(async () => {
+    await new Promise((resolve, reject) => {
+      server.close((error) => error ? reject(error) : resolve());
+      server.closeAllConnections();
+    });
+  });
+
+  return {
+    baseUrl: `http://127.0.0.1:${server.address().port}/v1`,
+    credential,
+    requests,
+    async release(key, text) {
+      await expect.poll(() => pending.has(key)).toBe(true);
+      const reply = pending.get(key);
+      pending.delete(key);
+      reply.delta(text);
+      reply.finish();
+    },
+  };
+}
+
+test("streams a desktop conversation, shares it with an independent observer, and cancels a Run", { timeout: 60_000 }, async (t) => {
+  const fixture = await createFixture(t);
+  await writeFile(fixture.preferencesFile, JSON.stringify({ version: 1, languagePreference: "en", recentWorkspaces: [] }));
+  const fake = await createConversationProvider(t);
+  const { client, observer } = fixture.runtime;
+  await client.connect();
+  const provider = {
+    label: "Local fixture", protocol: "openai-completions", baseUrl: fake.baseUrl, auth: "none",
+    models: [{ id: "deterministic-model", label: "Deterministic" }],
+  };
+  const configuration = await observer.modelCommand({ action: "save-provider", provider });
+  assert.equal(configuration.status, "configuration");
+
+  const { app, window } = await fixture.launch();
+  await respondToPicker(app, window.getByTestId("sidebar-open"), fixture.first);
+  const project = projectButton(window, fixture.first);
+  await project.hover();
+  await project.locator("..").getByTestId("new-session").click();
+  await expect(window.getByTestId("session-draft")).toBeAttached();
+  const prompt = window.getByRole("textbox", { name: "Message Foina" });
+  await expect(prompt).toBeVisible();
+  assert.deepEqual(await observer.listSessions(fixture.first), []);
+  await prompt.fill("Remember the word cedar");
+  await window.getByRole("button", { name: "Model settings", exact: true }).click();
+  await expect(window.getByTestId("model-settings")).toBeVisible();
+  await window.getByTestId("settings-back").click();
+  await expect(prompt).toHaveValue("Remember the word cedar");
+  await window.getByTestId("chat-model").click();
+  await window.getByRole("option", { name: "Deterministic · Local fixture", exact: true }).click();
+
+  const send = window.getByRole("button", { name: "Send", exact: true });
+  const stop = window.getByRole("button", { name: "Stop", exact: true });
+  const timeline = window.getByTestId("conversation-messages");
+  await send.click();
+  await expect(timeline.getByText("I remember", { exact: true })).toBeVisible();
+  await expect(sessionButton(window, "Remember the word cedar")).toHaveAttribute("aria-current", "true");
+  await expect(window.getByTestId("session-id")).toBeVisible();
+  const sessionId = await window.getByTestId("session-id").innerText();
+
+  const observation = observer.observeConversation(sessionId, AbortSignal.timeout(15_000))[Symbol.asyncIterator]();
+  try {
+    const initial = await observation.next();
+    assert.equal(initial.done, false);
+    assert.equal(initial.value.type, "snapshot");
+    assert.deepEqual(initial.value.snapshot.messages.map(({ role, text }) => [role, text]), [
+      ["user", "Remember the word cedar"], ["assistant", "I remember"],
+    ]);
+    assert.equal(initial.value.snapshot.runs[0].status, "running");
+
+    await fake.release("title", "Cedar conversation");
+    await expect(sessionButton(window, "Cedar conversation")).toHaveAttribute("aria-current", "true");
+    assert.equal(await window.getByTestId("session-id").innerText(), sessionId);
+    await expect(timeline.getByText("I remember", { exact: true })).toBeVisible();
+    await fake.release("opening", " cedar.");
+
+    const updates = [];
+    for (;;) {
+      const { done, value } = await observation.next();
+      assert.equal(done, false);
+      updates.push(value);
+      if (value.type === "run" && value.run.status === "completed") break;
+    }
+    assert.deepEqual(updates.filter(({ type }) => type === "text").map(({ text }) => text), [" cedar."]);
+  } finally {
+    await observation.return();
+  }
+
+  await expect(timeline.getByText("I remember cedar.", { exact: true })).toBeVisible();
+  await expect(timeline.getByRole("listitem")).toHaveCount(2);
+  await expect(window.getByText("Reply complete", { exact: true })).toBeVisible();
+  const first = await observer.readConversation(sessionId);
+  assert.deepEqual(first.messages.map(({ text }) => text), ["Remember the word cedar", "I remember cedar."]);
+  assert.equal(first.runs[0].status, "completed");
+
+  await prompt.fill("What word did I give you?");
+  await send.click();
+  await expect(timeline.getByText("The word was cedar.", { exact: true })).toBeVisible();
+  await expect(window.getByText("Reply complete", { exact: true })).toBeVisible();
+  await prompt.fill("Stop this reply");
+  await send.click();
+  await expect(timeline.getByText("Retained partial reply", { exact: true })).toBeVisible();
+  await stop.click();
+  await expect(timeline.getByText("Run canceled", { exact: true })).toBeVisible();
+  await fake.release("cancel", " later content");
+  const final = await observer.readConversation(sessionId);
+  assert.deepEqual(final.runs.map(({ status }) => status), ["completed", "completed", "canceled"]);
+  assert.deepEqual(final.messages.map(({ text }) => text), [
+    "Remember the word cedar", "I remember cedar.", "What word did I give you?", "The word was cedar.",
+    "Stop this reply", "Retained partial reply",
+  ]);
+  await expect(timeline.getByRole("listitem")).toHaveCount(6);
+  await expect(timeline.getByText("Retained partial reply", { exact: true })).toBeVisible();
+  await expect(prompt).toBeEnabled();
+  assert.equal(fake.requests.length, 4);
+
+  await prompt.fill("Try the repaired connection");
+  await send.click();
+  await expect(timeline.getByText("The provider rejected the credentials. Update them and try again.")).toBeVisible();
+  await expect(timeline.getByText("Run failed", { exact: true })).toBeVisible();
+  const failed = await observer.readConversation(sessionId);
+  assert.equal(failed.runs.at(-1).failure, "invalid-credentials");
+  assert(!JSON.stringify(failed).includes(fake.credential));
+
+  const repaired = await observer.modelCommand({ action: "save-provider", provider: {
+    ...provider, id: configuration.configuration.connections[0].id, auth: "api-key", apiKey: fake.credential,
+  } });
+  assert.equal(repaired.status, "configuration");
+  assert(!JSON.stringify(repaired).includes(fake.credential));
+  await window.getByRole("button", { name: "Try again", exact: true }).click();
+  await expect(timeline.getByText("Connection restored.", { exact: true })).toBeVisible();
+  await expect(window.getByText("Reply complete", { exact: true })).toBeVisible();
+  await expect(timeline.getByText("Try the repaired connection", { exact: true })).toHaveCount(1);
+  await expect(window.getByTestId("session-id")).toHaveText(sessionId);
+  await expect(timeline).not.toContainText(fake.credential);
+  assert.deepEqual((await observer.readConversation(sessionId)).runs.slice(-2).map(({ status }) => status), ["failed", "completed"]);
+
+  const exportPath = join(fixture.first, "Conversation.jsonl");
+  await app.evaluate(({ dialog }, path) => {
+    dialog.showSaveDialog = async () => ({ canceled: false, filePath: path });
+  }, exportPath);
+  await window.getByRole("button", { name: "Export JSONL", exact: true }).click();
+  await expect(window.getByText("Conversation exported.", { exact: true })).toBeVisible();
+  const exported = await readFile(exportPath, "utf8");
+  assert(!exported.includes(fake.credential));
+  const [header, ...rows] = exported.trimEnd().split("\n").map(JSON.parse);
+  assert.equal(header.type, "session");
+  assert.equal(header.session.id, sessionId);
+  assert.equal(rows.filter(({ type }) => type === "message").at(-1).message.text, "Connection restored.");
+});
+
 test("opens, cancels, retries, and switches workspaces from the built desktop app", async (t) => {
   const fixture = await createFixture(t);
   const firstSession = await fixture.runtime.client.createSession(fixture.first, "First project session");
@@ -287,8 +507,10 @@ test("restores saved projects, language, and theme behind an isolated preload", 
   assert.deepEqual(exposed, {
     require: "undefined",
     members: [
-      "copySessionId", "getState", "listSessions", "openSession", "openWorkspace",
-      "pickWorkspace", "platform", "setLanguagePreference", "setThemePreference",
+      "cancelRun", "copySessionId", "exportConversation", "getState", "listSessions",
+      "modelCommand", "onConversation", "openSession", "openWorkspace", "pickWorkspace",
+      "platform", "setLanguagePreference", "setSessionModel", "setThemePreference",
+      "startObservation", "stopObservation", "submitPrompt",
     ],
   });
 

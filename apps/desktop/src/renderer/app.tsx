@@ -1,10 +1,13 @@
-import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { I18nProvider } from "react-aria-components";
-import type { DesktopState, WorkspaceOpenFailure } from "../shared/desktop";
+import type { ModelConfiguration } from "../../../../packages/runtime/src/conversation";
+import type { DesktopState, SessionSummary, WorkspaceOpenFailure } from "../shared/desktop";
+import { Conversation } from "./chat";
 import { Button, IconButton } from "./board-ui/buttons";
 import { Toast, Toaster } from "./board-ui/toast";
 import { AddGlyph, SettingsGlyph } from "./icons";
 import { catalogs, type Messages } from "./messages";
+import { ModelSettings } from "./model-settings";
 import { ProjectRow, SessionContent, type ProjectSessions, type WorkspaceTarget } from "./session-navigation";
 import { Settings, SettingsSidebar } from "./settings";
 import { WorkspaceTabs, type Pane } from "./workspace-tabs";
@@ -83,11 +86,16 @@ export function App({ initialState, startupFailed = false }: { initialState: Des
   const [target, setTarget] = useState<WorkspaceTarget | null>(null);
   const [branches, setBranches] = useState(() => new Map<string, ProjectSessions>());
   const branchRequests = useRef(new Map<string, symbol>());
+  const promptTexts = useRef(new Map<string, string>());
+  const titleWatches = useRef(new Map<string, () => void>());
   const draftRequest = useRef<symbol | null>(null);
   const [folderFailure, setFolderFailure] = useState<WorkspaceOpenFailure | null>(null);
   const [startupError, setStartupError] = useState(startupFailed);
   const [storageWarning, setStorageWarning] = useState(initialState.storageError);
   const [busy, setBusy] = useState(false);
+  const [modelConfiguration, setModelConfiguration] = useState<ModelConfiguration | null>(null);
+  const [modelLoadError, setModelLoadError] = useState(false);
+  const modelRequest = useRef(0);
   const pending = useRef(false);
   const dismissedReadWarning = useRef(false);
   const addButton = useRef<HTMLButtonElement>(null);
@@ -96,6 +104,36 @@ export function App({ initialState, startupFailed = false }: { initialState: Des
   const workspaceFocus = useRef<"settings" | "add" | null>(null);
   const messages = catalogs[state.language];
   const platform = window.foina?.platform;
+  const modelSurface = screen === "settings" ? "settings" : target?.kind;
+  const conversationKey = target?.kind === "draft" ? target.draftId : target?.sessionId;
+
+  const updateModels = useCallback((configuration: ModelConfiguration) => {
+    modelRequest.current++;
+    setModelLoadError(false);
+    setModelConfiguration(configuration);
+  }, []);
+
+  const refreshModels = useCallback(() => {
+    const request = ++modelRequest.current;
+    void window.foina.modelCommand({ action: "configuration" }).then((result) => {
+      if (request !== modelRequest.current) return;
+      if (result.status === "configuration") updateModels(result.configuration);
+      else setModelLoadError(true);
+    }).catch(() => {
+      if (request === modelRequest.current) setModelLoadError(true);
+    });
+  }, [updateModels]);
+
+  useEffect(() => {
+    if (modelSurface) refreshModels();
+  }, [modelSurface, refreshModels]);
+
+  useEffect(() => {
+    const watches = titleWatches.current;
+    return () => {
+      for (const stop of watches.values()) stop();
+    };
+  }, []);
 
   useEffect(() => {
     document.documentElement.lang = state.language;
@@ -175,8 +213,9 @@ export function App({ initialState, startupFailed = false }: { initialState: Des
     try {
       const sessions = await window.foina.listSessions(id);
       if (isCurrent()) setBranch(id, { status: "ready", sessions });
-    } catch {
-      if (isCurrent()) setBranch(id, { status: "failed" });
+    } catch (error) {
+      if (isCurrent()) setBranch(id, { status: "failed", legacy: error instanceof Error
+        && error.message.includes("legacy-runtime-active") });
     }
   }
 
@@ -204,7 +243,7 @@ export function App({ initialState, startupFailed = false }: { initialState: Des
       if (!workspace) return;
 
       setFolderFailure(null);
-      setTarget({ kind: "draft", workspaceId: workspace.id });
+      setTarget({ kind: "draft", workspaceId: workspace.id, draftId: crypto.randomUUID() });
       setPane("chat");
     } catch {
       if (draftRequest.current === request) setFolderFailure("unknown");
@@ -227,6 +266,78 @@ export function App({ initialState, startupFailed = false }: { initialState: Des
     } catch {
       updateDetails({ status: "failed" });
     }
+  }
+
+  function acceptDraft(draft: Extract<WorkspaceTarget, { kind: "draft" }>, session: SessionSummary) {
+    const { workspaceId } = draft;
+    branchRequests.current.set(workspaceId, Symbol());
+    setBranches((previous) => {
+      const existing = previous.get(workspaceId);
+      const sessions = existing?.status === "ready" ? existing.sessions : [];
+      return new Map(previous).set(workspaceId, {
+        status: "ready", sessions: [session, ...sessions.filter((item) => item.id !== session.id)],
+      });
+    });
+    setTarget((current) => current?.kind === "draft" && current.draftId === draft.draftId
+      ? { kind: "session", workspaceId, sessionId: session.id, details: { status: "ready", session } } : current);
+    watchGeneratedTitle(workspaceId, session);
+    void window.foina.listSessions(workspaceId).then((sessions) => {
+      setBranches((previous) => {
+        const branch = previous.get(workspaceId);
+        if (branch?.status !== "ready") return previous;
+        const currentSession = branch.sessions.find(({ id }) => id === session.id);
+        return new Map(previous).set(workspaceId, {
+          status: "ready",
+          sessions: sessions.map((row) => row.id === session.id && currentSession?.title !== session.title
+            ? currentSession ?? row : row),
+        });
+      });
+    }).catch(() => undefined);
+  }
+
+  function watchGeneratedTitle(workspaceId: string, session: SessionSummary) {
+    const observationId = crypto.randomUUID();
+    const unlisten = window.foina.onConversation((event) => {
+      if (event.observationId !== observationId) return;
+      if ("error" in event) {
+        stop();
+        return;
+      }
+      const update = event.update;
+      const title = update.type === "title" ? update.title
+        : update.type === "snapshot" ? update.snapshot.session.title : undefined;
+      if (title && title !== session.title) {
+        updateSessionTitle(workspaceId, session.id, title);
+        stop();
+      }
+    });
+    const timeout = setTimeout(stop, 23_000);
+    titleWatches.current.set(observationId, stop);
+    void window.foina.startObservation(workspaceId, session.id, observationId).catch(stop);
+
+    function stop() {
+      if (!titleWatches.current.delete(observationId)) return;
+      clearTimeout(timeout);
+      unlisten();
+      void window.foina.stopObservation(observationId).catch(() => undefined);
+    }
+  }
+
+  function updateSessionTitle(workspaceId: string, sessionId: string, title: string) {
+    setBranches((previous) => {
+      const branch = previous.get(workspaceId);
+      if (branch?.status !== "ready" || !branch.sessions.some((session) => session.id === sessionId
+        && session.title !== title)) return previous;
+      return new Map(previous).set(workspaceId, {
+        status: "ready",
+        sessions: branch.sessions.map((session) => session.id === sessionId ? { ...session, title } : session),
+      });
+    });
+    setTarget((current) => {
+      if (current?.kind !== "session" || current.sessionId !== sessionId || current.details.status !== "ready"
+        || current.details.session.title === title) return current;
+      return { ...current, details: { status: "ready", session: { ...current.details.session, title } } };
+    });
   }
 
   async function pickWorkspace(trigger: HTMLButtonElement, focusOnSuccess?: () => HTMLButtonElement | null) {
@@ -300,7 +411,10 @@ export function App({ initialState, startupFailed = false }: { initialState: Des
               busy={busy}
               changeLanguage={(preference) => void changePreference(() => window.foina.setLanguagePreference(preference))}
               changeTheme={(preference) => void changePreference(() => window.foina.setThemePreference(preference))}
-            />
+            >
+              <ModelSettings configuration={modelConfiguration} loadError={modelLoadError}
+                onConfiguration={updateModels} reload={refreshModels} messages={messages} />
+            </Settings>
           </>
         ) : (
           <>
@@ -321,18 +435,42 @@ export function App({ initialState, startupFailed = false }: { initialState: Des
             />
             <main className="surface workspace" aria-labelledby={workspaceLabelId}>
               <span className="sr-only" id={workspaceLabelId}>{messages.workspace}</span>
-              {target && (
+              {target && conversationKey && (
                 <WorkspaceTabs
                   labelId={workspaceLabelId}
                   messages={messages}
                   pane={pane}
                   setPane={setPane}
                   chatContent={(
-                    <SessionContent
-                      target={target}
-                      messages={messages}
-                      retry={(workspaceId, sessionId) => void openSession(workspaceId, sessionId)}
-                    />
+                    target.kind === "session" && target.details.status !== "ready" ? (
+                      <SessionContent target={target} messages={messages}
+                        retry={(workspaceId, sessionId) => void openSession(workspaceId, sessionId)} />
+                    ) : (
+                      <Conversation
+                        key={conversationKey}
+                        workspaceId={target.workspaceId}
+                        sessionId={target.kind === "session" ? target.sessionId : undefined}
+                        configuration={modelConfiguration}
+                        messages={messages}
+                        initialText={promptTexts.current.get(conversationKey) ?? ""}
+                        onInput={(text) => {
+                          if (text) promptTexts.current.set(conversationKey, text);
+                          else promptTexts.current.delete(conversationKey);
+                        }}
+                        onConsumed={(text) => {
+                          if (promptTexts.current.get(conversationKey) === text) promptTexts.current.delete(conversationKey);
+                        }}
+                        refreshModels={refreshModels}
+                        onAccepted={(session) => { if (target.kind === "draft") acceptDraft(target, session); }}
+                        onTitle={(title) => {
+                          if (target.kind === "session") updateSessionTitle(target.workspaceId, target.sessionId, title);
+                        }}
+                        openSettings={() => setScreen("settings")}
+                      >
+                        <SessionContent target={target} messages={messages}
+                          retry={(workspaceId, sessionId) => void openSession(workspaceId, sessionId)} />
+                      </Conversation>
+                    )
                   )}
                 />
               )}

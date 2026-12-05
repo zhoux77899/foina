@@ -1,7 +1,12 @@
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
 import type { Socket } from 'node:net'
+import type {
+  ConversationEvent, ConversationMessage, ModelCommand, ModelCommandResult, ModelConfiguration,
+  ModelFailure, ModelOption, ModelProtocol, ModelRef, Run, SubmitPrompt, SubmitResult,
+} from './conversation'
 
 export const protocolVersion = 1
+export const conversationProtocolVersion = 1
 export const socketTimeout = 2_000
 const frameLimit = 8 * 1024 * 1024
 
@@ -18,7 +23,7 @@ export interface RuntimeIdentity {
 }
 
 const errorCodes = [
-  'unavailable', 'incompatible', 'invalid-request', 'storage', 'workspace-unavailable',
+  'unavailable', 'incompatible', 'invalid-request', 'storage', 'workspace-unavailable', 'legacy-runtime-active',
 ] as const
 export type RuntimeErrorCode = typeof errorCodes[number]
 
@@ -34,6 +39,28 @@ export type Command =
   | { command: 'list-sessions'; workspacePath: string }
   | { command: 'create-session'; workspacePath: string; title: string }
   | { command: 'open-session'; id: string }
+  | { command: 'submit-prompt'; input: SubmitPrompt }
+  | { command: 'observe-conversation'; sessionId: string }
+  | { command: 'cancel-run'; sessionId: string; runId: string }
+  | { command: 'set-session-model'; sessionId: string; model: ModelRef }
+  | { command: 'model'; input: ModelCommand }
+
+const modelProtocols = ['openai-completions', 'openai-responses', 'anthropic-messages', 'google-generative-ai']
+const modelFailures = [
+  'model-required', 'model-unavailable', 'missing-credentials', 'invalid-credentials', 'provider-unavailable',
+  'rate-limited', 'invalid-configuration', 'storage', 'sign-in-required', 'authorization-declined', 'authorization-expired',
+]
+
+export function validText(value: unknown): value is string {
+  return typeof value === 'string' && value.trim().length > 0 && !value.includes('\0')
+}
+
+export function commandSocketTimeout(command: Command): number {
+  if (command.command === 'observe-conversation') return 0
+  if (command.command === 'model') return 45_000
+  if (command.command === 'submit-prompt') return 10_000
+  return socketTimeout
+}
 
 export function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -51,6 +78,130 @@ export function isIdentity(value: unknown): value is RuntimeIdentity {
 export function isSession(value: unknown): value is Session {
   return isRecord(value) && typeof value.id === 'string' && typeof value.workspacePath === 'string'
     && typeof value.title === 'string' && typeof value.createdAt === 'string'
+}
+
+export function isModelRef(value: unknown): value is ModelRef {
+  return isRecord(value) && validText(value.connectionId) && value.connectionId.length <= 256
+    && validText(value.modelId) && value.modelId.length <= 256
+}
+
+export function isSequence(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
+}
+
+function isModelFailure(value: unknown): value is ModelFailure {
+  return typeof value === 'string' && modelFailures.includes(value)
+}
+
+function isModelProtocol(value: unknown): value is ModelProtocol {
+  return typeof value === 'string' && modelProtocols.includes(value)
+}
+
+function isModelOption(value: unknown): value is ModelOption {
+  return isRecord(value) && validText(value.id) && validText(value.label)
+}
+
+function isModelList(value: unknown): value is ModelOption[] {
+  return Array.isArray(value) && value.every(isModelOption)
+}
+
+function isModelConfiguration(value: unknown): value is ModelConfiguration {
+  return isRecord(value) && (value.recentModel === null || isModelRef(value.recentModel))
+    && Array.isArray(value.connections) && value.connections.every((connection: unknown) => {
+      if (!isRecord(connection) || !validText(connection.id) || !validText(connection.label)
+        || !isModelList(connection.models)) return false
+      if (connection.kind === 'chatgpt') return ['configured', 'missing'].includes(connection.credential as string)
+      return connection.kind === 'custom' && isModelProtocol(connection.protocol) && validText(connection.baseUrl)
+        && ['api-key', 'none'].includes(connection.auth as string)
+        && ['configured', 'missing', 'none'].includes(connection.credential as string)
+    })
+}
+
+export function isModelCommandResult(value: unknown): value is ModelCommandResult {
+  if (!isRecord(value)) return false
+  switch (value.status) {
+    case 'configuration': return isModelConfiguration(value.configuration)
+    case 'models': return isModelList(value.models)
+    case 'sign-in-started': return validText(value.attemptId) && validText(value.authorizationUrl)
+    case 'failed': return isModelFailure(value.reason)
+    case 'pending':
+    case 'connected':
+    case 'canceled':
+    case 'success':
+    case 'revocation-unconfirmed': return true
+    default: return false
+  }
+}
+
+export function parseModelCommand(value: unknown): ModelCommand | undefined {
+  if (!isRecord(value)) return undefined
+  const action = value.action
+  switch (action) {
+    case 'configuration': return { action }
+    case 'save-provider': {
+      const provider = value.provider
+      if (!isRecord(provider) || !validText(provider.label) || !isModelProtocol(provider.protocol)
+        || !isModelList(provider.models) || !validText(provider.baseUrl)
+        || (provider.auth !== 'api-key' && provider.auth !== 'none')
+        || (provider.apiKey !== undefined && typeof provider.apiKey !== 'string')
+        || (provider.id !== undefined && !validText(provider.id))) return undefined
+      return {
+        action,
+        provider: {
+          id: provider.id, label: provider.label, protocol: provider.protocol, baseUrl: provider.baseUrl,
+          auth: provider.auth, apiKey: provider.apiKey, models: provider.models.map(({ id, label }) => ({ id, label })),
+        },
+      }
+    }
+    case 'remove-provider':
+    case 'discover-models':
+    case 'sign-out':
+      return validText(value.connectionId) ? { action, connectionId: value.connectionId } : undefined
+    case 'check-connection': return isModelRef(value.model) ? { action, model: modelRef(value.model) } : undefined
+    case 'start-sign-in':
+      return value.connectionId === undefined || validText(value.connectionId)
+        ? { action, connectionId: value.connectionId } : undefined
+    case 'sign-in-status':
+    case 'cancel-sign-in':
+      return validText(value.attemptId) ? { action, attemptId: value.attemptId } : undefined
+    default: return undefined
+  }
+}
+
+export function modelRef({ connectionId, modelId }: ModelRef): ModelRef {
+  return { connectionId, modelId }
+}
+
+export function isRun(value: unknown): value is Run {
+  return isRecord(value) && validText(value.id) && validText(value.requestId) && validText(value.userMessageId)
+    && isModelRef(value.model) && ['running', 'completed', 'failed', 'canceled', 'interrupted'].includes(value.status as string)
+    && (value.failure === undefined || isModelFailure(value.failure))
+}
+
+export function isConversationMessage(value: unknown): value is ConversationMessage {
+  return isRecord(value) && validText(value.id) && validText(value.runId)
+    && (value.role === 'user' || value.role === 'assistant') && typeof value.text === 'string'
+}
+
+export function isConversationEvent(value: unknown): value is ConversationEvent {
+  if (!isRecord(value) || !isSequence(value.sequence)) return false
+  switch (value.type) {
+    case 'run': return isRun(value.run) && Array.isArray(value.messages) && value.messages.every(isConversationMessage)
+    case 'text': return validText(value.messageId) && typeof value.text === 'string'
+    case 'title': return validText(value.title)
+    case 'model': return isModelRef(value.model)
+    default: return false
+  }
+}
+
+export function isSubmitResult(value: unknown): value is SubmitResult {
+  if (!isRecord(value)) return false
+  switch (value.status) {
+    case 'accepted': return isSession(value.session) && isRun(value.run)
+    case 'busy': return validText(value.runId)
+    case 'failed': return isModelFailure(value.reason)
+    default: return false
+  }
 }
 
 export function isErrorCode(value: unknown): value is RuntimeErrorCode {
@@ -110,12 +261,11 @@ export function createPeer(socket: Socket) {
     }
   }
 
-  function send(message: unknown): Promise<void> {
-    const frame = encodeFrame(message)
+  function sendFrame(frame: string): Promise<void> {
     return new Promise((resolve, reject) => {
       socket.write(frame, (error) => error ? reject(error) : resolve())
     })
   }
 
-  return { read, send }
+  return { read, send: (message: unknown) => sendFrame(encodeFrame(message)), sendFrame }
 }

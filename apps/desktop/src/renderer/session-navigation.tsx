@@ -6,12 +6,13 @@ import { AddGlyph, ChatGlyph, CopyGlyph, FolderGlyph } from "./icons";
 import type { Messages } from "./messages";
 
 export type ProjectSessions =
-  | { status: "opening" | "loading" | "failed" }
+  | { status: "opening" | "loading" }
+  | { status: "failed"; legacy?: boolean }
   | { status: "folder-failed"; reason: WorkspaceOpenFailure }
   | { status: "ready"; sessions: SessionSummary[] };
 
 export type WorkspaceTarget =
-  | { kind: "draft"; workspaceId: string }
+  | { kind: "draft"; workspaceId: string; draftId: string }
   | {
       kind: "session";
       workspaceId: string;
@@ -35,7 +36,7 @@ export function ProjectRow({ workspace, branch, selectedSessionId, messages, tog
   const expanded = branch !== undefined;
   const loading = branch?.status === "opening" || branch?.status === "loading";
   const error = branch?.status === "folder-failed" ? messages.folderFailures[branch.reason]
-    : branch?.status === "failed" ? messages.sessionListError : null;
+    : branch?.status === "failed" ? (branch.legacy ? messages.legacyRuntime : messages.sessionListError) : null;
 
   return (
     <li className="project-row">
@@ -172,14 +173,7 @@ export function SessionContent({ target, messages, retry }: {
   messages: Messages;
   retry: (workspaceId: string, sessionId: string) => void;
 }) {
-  const draftLabelId = useId();
-  if (target.kind === "draft") {
-    return (
-      <section className="session-draft" aria-labelledby={draftLabelId} data-testid="session-draft">
-        <span id={draftLabelId} hidden>{messages.newSession}</span>
-      </section>
-    );
-  }
+  if (target.kind === "draft") return null;
 
   switch (target.details.status) {
     case "ready":

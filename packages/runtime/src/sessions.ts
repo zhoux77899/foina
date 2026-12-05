@@ -2,17 +2,41 @@ import { randomUUID } from 'node:crypto'
 import { opendir, realpath } from 'node:fs/promises'
 import { isAbsolute, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
-import { encodeFrame, isRecord, RuntimeError, successResult, type Command, type Session } from './protocol'
-
-function validText(value: unknown): value is string {
-  return typeof value === 'string' && value.trim().length > 0 && !value.includes('\0')
-}
+import {
+  encodeFrame, isModelRef, isRecord, modelRef, parseModelCommand, RuntimeError, successResult,
+  validText, type Command, type Session,
+} from './protocol'
 
 export function readCommand(value: unknown): Command {
   if (isRecord(value)) {
     if (value.command === 'identity') return { command: 'identity' }
     if (value.command === 'open-session' && validText(value.id)) {
       return { command: value.command, id: value.id }
+    }
+    if (value.command === 'submit-prompt' && isRecord(value.input)) {
+      const { requestId, text, model, retryRunId, workspacePath, sessionId } = value.input
+      if (validText(requestId) && requestId.length <= 256 && typeof text === 'string' && !text.includes('\0')
+        && Buffer.byteLength(text) <= 256 * 1024 && (retryRunId !== undefined || validText(text))
+        && (model === undefined || isModelRef(model)) && (retryRunId === undefined || validText(retryRunId))) {
+        const input = { requestId, text, model: model && modelRef(model), retryRunId }
+        if (workspacePath === undefined && validText(sessionId)) return { command: value.command, input: { ...input, sessionId } }
+        if (sessionId === undefined && retryRunId === undefined && validText(workspacePath) && isAbsolute(workspacePath)) {
+          return { command: value.command, input: { ...input, workspacePath } }
+        }
+      }
+    }
+    if (validText(value.sessionId)) {
+      if (value.command === 'observe-conversation') return { command: value.command, sessionId: value.sessionId }
+      if (value.command === 'cancel-run' && validText(value.runId)) {
+        return { command: value.command, sessionId: value.sessionId, runId: value.runId }
+      }
+      if (value.command === 'set-session-model' && isModelRef(value.model)) {
+        return { command: value.command, sessionId: value.sessionId, model: modelRef(value.model) }
+      }
+    }
+    if (value.command === 'model') {
+      const input = parseModelCommand(value.input)
+      if (input) return { command: value.command, input }
     }
     if (validText(value.workspacePath) && isAbsolute(value.workspacePath)) {
       if (value.command === 'list-sessions') {
@@ -26,7 +50,7 @@ export function readCommand(value: unknown): Command {
   throw new RuntimeError('invalid-request')
 }
 
-async function canonicalWorkspace(path: string): Promise<string> {
+export async function canonicalWorkspace(path: string): Promise<string> {
   try {
     const canonical = await realpath(path)
     const directory = await opendir(canonical)
@@ -72,21 +96,28 @@ export function openSessionStore(directory: string) {
     const insert = database.prepare(`
       INSERT INTO sessions (id, workspace_path, title, created_at) VALUES (?, ?, ?, ?)
     `)
+    const updateTitle = database.prepare('UPDATE sessions SET title = ? WHERE id = ?')
+
+    function insertSession(workspacePath: string, title: string): Session {
+      const session = { id: randomUUID(), workspacePath, title, createdAt: new Date().toISOString() }
+      encodeFrame(successResult(session))
+      insert.run(session.id, session.workspacePath, session.title, session.createdAt)
+      return session
+    }
 
     return {
+      database,
       close: () => database.close(),
       async listSessions(workspacePath: string): Promise<Session[]> {
         const path = await canonicalWorkspace(workspacePath)
         return list.all(path) as unknown as Session[]
       },
       async createSession(workspacePath: string, title: string): Promise<Session> {
-        const session = {
-          id: randomUUID(), workspacePath: await canonicalWorkspace(workspacePath),
-          title, createdAt: new Date().toISOString(),
-        }
-        encodeFrame(successResult(session))
-        insert.run(session.id, session.workspacePath, session.title, session.createdAt)
-        return session
+        return insertSession(await canonicalWorkspace(workspacePath), title)
+      },
+      insertSession,
+      updateTitle(id: string, title: string): void {
+        updateTitle.run(title, id)
       },
       openSession(id: string): Session | null {
         const session = open.get(id)

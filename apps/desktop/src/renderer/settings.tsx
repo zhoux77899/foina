@@ -1,4 +1,4 @@
-import type { Ref } from "react";
+import type { ReactNode, Ref } from "react";
 import { isLanguagePreference, isThemePreference, type LanguagePreference, type ThemePreference } from "../shared/desktop";
 import { Button } from "./board-ui/buttons";
 import { Select, SelectItem } from "./board-ui/select";
@@ -19,13 +19,14 @@ export function SettingsSidebar({ messages, back, backRef }: {
   );
 }
 
-export function Settings({ messages, languagePreference, themePreference, busy, changeLanguage, changeTheme }: {
+export function Settings({ messages, languagePreference, themePreference, busy, changeLanguage, changeTheme, children }: {
   messages: Messages;
   languagePreference: LanguagePreference;
   themePreference: ThemePreference;
   busy: boolean;
   changeLanguage: (preference: LanguagePreference) => void;
   changeTheme: (preference: ThemePreference) => void;
+  children?: ReactNode;
 }) {
   return (
     <main className="surface settings" aria-labelledby="settings-heading" data-testid="settings-page">
@@ -60,6 +61,7 @@ export function Settings({ messages, languagePreference, themePreference, busy, 
               <SelectItem id="zh-Hans" textValue={messages.simplifiedChinese}><span lang="zh-Hans">{messages.simplifiedChinese}</span></SelectItem>
             </Select>
           </div>
+          {children}
         </div>
       </div>
     </main>

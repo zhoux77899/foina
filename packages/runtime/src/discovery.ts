@@ -4,6 +4,7 @@ import { lstat, mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/
 import { homedir, tmpdir } from 'node:os'
 import { basename, isAbsolute, join } from 'node:path'
 import { promisify } from 'node:util'
+import { backup, DatabaseSync } from 'node:sqlite'
 import { isRecord, isSecret, protocolVersion, RuntimeError } from './protocol'
 
 const runFile = promisify(execFile)
@@ -11,6 +12,7 @@ const isWindows = process.platform === 'win32'
 const pipePrefix = '\\\\.\\pipe\\foina-runtime-'
 const socketName = 'runtime.sock'
 const endpointFile = 'endpoint.json'
+const sessionFile = 'sessions.sqlite'
 
 export interface Discovery {
   version: number
@@ -18,18 +20,68 @@ export interface Discovery {
   token: string
 }
 
+function windowsDataDirectory(): string {
+  const localAppData = process.env.LOCALAPPDATA ?? ''
+  return isAbsolute(localAppData) ? localAppData : join(homedir(), 'AppData', 'Local')
+}
+
+export function defaultConfigurationDirectory(): string {
+  return join(homedir(), '.foina')
+}
+
 export function defaultRuntimeDirectory(): string {
-  if (isWindows) {
-    const localAppData = process.env.LOCALAPPDATA ?? ''
-    const root = isAbsolute(localAppData) ? localAppData : join(homedir(), 'AppData', 'Local')
-    return join(root, 'Foina Runtime')
-  }
+  if (isWindows) return join(windowsDataDirectory(), 'foina')
   if (process.platform === 'darwin') {
     return join(homedir(), 'Library', 'Application Support', 'Foina', 'runtime')
   }
   const xdgData = process.env.XDG_DATA_HOME ?? ''
   const root = isAbsolute(xdgData) ? xdgData : join(homedir(), '.local', 'share')
   return join(root, 'foina', 'runtime')
+}
+
+export function legacyRuntimeDirectory(): string | undefined {
+  return isWindows ? join(windowsDataDirectory(), 'Foina Runtime') : undefined
+}
+
+async function existingPath(path: string) {
+  try {
+    return await lstat(path)
+  } catch (error) {
+    if (isRecord(error) && error.code === 'ENOENT') return null
+    throw new RuntimeError('storage', { cause: error })
+  }
+}
+
+export async function existingLegacyRuntimeDirectory(): Promise<string | undefined> {
+  const directory = legacyRuntimeDirectory()
+  if (!directory || !await existingPath(directory)) return undefined
+  await requirePrivateDirectory(directory)
+  return directory
+}
+
+// Call while holding both ownership locks. Back up the database through SQLite
+// so the migration also works if the old process used a journal.
+export async function migrateLegacySessions(directory: string, legacyDirectory: string): Promise<void> {
+  const destination = join(directory, sessionFile)
+  if (await existingPath(destination)) return
+  const sourcePath = join(legacyDirectory, sessionFile)
+  const sourceInfo = await existingPath(sourcePath)
+  if (!sourceInfo) return
+  if (!sourceInfo.isFile()) throw new RuntimeError('storage')
+
+  const temporaryPath = join(directory, `${sessionFile}.${randomUUID()}.tmp`)
+  try {
+    const source = new DatabaseSync(sourcePath, { readOnly: true })
+    try {
+      await backup(source, temporaryPath)
+    } finally {
+      source.close()
+    }
+    await rename(temporaryPath, destination)
+  } catch (cause) {
+    await rm(temporaryPath, { force: true }).catch(() => undefined)
+    throw new RuntimeError('storage', { cause })
+  }
 }
 
 // The directory must have its final DACL at creation, before either process opens a file in it.

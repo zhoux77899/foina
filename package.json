@@ -9,6 +9,6 @@
     "start": "bun --filter @foina/desktop start",
     "typecheck": "bun --filter '@foina/*' typecheck",
     "build": "bun --filter @foina/desktop build",
-    "test": "bun run build && bun --filter @foina/desktop test"
+    "test": "bun test packages/runtime/tests && bun run build && bun --filter @foina/desktop test"
   }
 }

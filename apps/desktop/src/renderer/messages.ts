@@ -1,6 +1,7 @@
 import type { AppLanguage, PreferencesFailure, WorkspaceOpenFailure } from "../shared/desktop";
+import { conversationCatalog, type ConversationMessages } from "./conversation-messages";
 
-export interface Messages {
+export interface Messages extends ConversationMessages {
   brand: string;
   projects: string;
   add: string;
@@ -38,6 +39,7 @@ export interface Messages {
 
 export const catalogs: Record<AppLanguage, Messages> = {
   en: {
+    ...conversationCatalog.en,
     brand: "Foina",
     projects: "Projects",
     add: "Add project",
@@ -82,6 +84,7 @@ export const catalogs: Record<AppLanguage, Messages> = {
     startupError: "Foina couldn’t load your desktop preferences.",
   },
   "zh-Hans": {
+    ...conversationCatalog["zh-Hans"],
     brand: "Foina",
     projects: "项目",
     add: "添加项目",

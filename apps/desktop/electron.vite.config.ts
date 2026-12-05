@@ -34,6 +34,8 @@ export default defineConfig({
   main: {
     build: {
       rolldownOptions: {
+        // Keep shared helpers in chunks rather than importing the executable Runtime entry.
+        preserveEntrySignatures: "strict",
         input: {
           index: fileURLToPath(new URL("./src/main/index.ts", import.meta.url)),
           runtime: fileURLToPath(new URL("../../packages/runtime/src/worker.ts", import.meta.url)),
