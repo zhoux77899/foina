@@ -6,6 +6,7 @@ import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { exportJWK, generateKeyPair, SignJWT } from 'jose'
 import { createChatGptAuth } from '../src/chatgpt-auth'
+import { createModelService } from '../src/models'
 
 const issuer = 'https://auth.openai.com'
 const resource = 'https://api.openai.com/v1'
@@ -23,7 +24,7 @@ async function fixture() {
   const { publicKey, privateKey } = await generateKeyPair('RS256')
   const publicJwk = { ...await exportJWK(publicKey), kid: 'test-key', alg: 'RS256', use: 'sig' }
   const identityRequests = new Map<string, {
-    authorization: URL; subject: string; scope: string; nonce: string; expiresIn: number;
+    authorization: URL; subject: string; scope: string; nonce: string; expiresIn: number; emailVerified: boolean;
   }>()
   const refreshes: string[] = []
   const revocations: string[] = []
@@ -64,12 +65,12 @@ async function fixture() {
 
     tokenCalls++
     const code = form.get('code')!
-    const { authorization, subject, scope, nonce, expiresIn } = identityRequests.get(code)!
+    const { authorization, subject, scope, nonce, expiresIn, emailVerified } = identityRequests.get(code)!
     expect(form.get('grant_type')).toBe('authorization_code')
     expect(form.get('redirect_uri')).toBe(authorization.searchParams.get('redirect_uri'))
     expect(createHash('sha256').update(form.get('code_verifier')!).digest('base64url'))
       .toBe(authorization.searchParams.get('code_challenge'))
-    const idToken = await new SignJWT({ nonce, name: 'Example User', email: 'user@example.test', email_verified: true })
+    const idToken = await new SignJWT({ nonce, name: 'Example User', email: 'user@example.test', email_verified: emailVerified })
       .setProtectedHeader({ alg: 'RS256', kid: 'test-key' })
       .setIssuer(issuer).setAudience(form.get('client_id')!).setSubject(subject)
       .setIssuedAt().setExpirationTime('1h').sign(privateKey)
@@ -94,7 +95,7 @@ async function fixture() {
     attempt: Awaited<ReturnType<typeof auth.start>>,
     code: string,
     clientId?: string,
-    overrides: Partial<{ subject: string; scope: string; nonce: string; expiresIn: number }> = {},
+    overrides: Partial<{ subject: string; scope: string; nonce: string; expiresIn: number; emailVerified: boolean }> = {},
   ) {
     const authorization = new URL(attempt.authorizationUrl)
     const callback = new URL(authorization.searchParams.get('redirect_uri')!)
@@ -102,7 +103,7 @@ async function fixture() {
     callback.search = new URLSearchParams({ code, state, ...(clientId ? { client_id: clientId } : {}) }).toString()
     identityRequests.set(code, {
       authorization, subject: 'same-user', scope: planScope,
-      nonce: authorization.searchParams.get('nonce')!, expiresIn: 3600, ...overrides,
+      nonce: authorization.searchParams.get('nonce')!, expiresIn: 3600, emailVerified: true, ...overrides,
     })
     const response = await fetch(callback)
     expect(response.status).toBe(200)
@@ -145,7 +146,7 @@ test('restores and reconnects isolated ChatGPT registrations by stable ID', asyn
   expect(auth.status(signIn.attemptId)).toEqual({ state: 'pending' })
 
   const first = await receive(signIn, 'first-code', 'oaiapp_workspace_one')
-  const second = await receive(await auth.start(), 'second-code', 'oaiapp_workspace_two')
+  const second = await receive(await auth.start(), 'second-code', 'oaiapp_workspace_two', { emailVerified: false })
   expect(first.state).toBe('connected')
   expect(second.state).toBe('connected')
   if (first.state !== 'connected' || second.state !== 'connected') throw new Error('Expected two connections')
@@ -155,6 +156,11 @@ test('restores and reconnects isolated ChatGPT registrations by stable ID', asyn
   expect(accounts[0].name).not.toBe(accounts[1].name)
   expect(JSON.stringify(accounts)).not.toContain(credentialsMarker)
   expect(await auth.listModels(first.accountId)).toEqual([{ id: 'listed', name: 'Listed Model' }])
+  const modelConfiguration = await createModelService(directory, { auth }).configuration()
+  expect(modelConfiguration.connections[0]).toMatchObject({ id: first.accountId, email: 'user@example.test', accountId: 'same-user' })
+  expect(modelConfiguration.connections[1]).toMatchObject({ id: second.accountId, label: accounts[1].name, accountId: 'same-user' })
+  expect(modelConfiguration.connections[1]).not.toHaveProperty('email')
+  expect(JSON.stringify(modelConfiguration)).not.toContain(credentialsMarker)
 
   const wrongAccount = await receive(await auth.start(first.accountId), 'wrong-account', undefined, { subject: 'different-user' })
   expect(wrongAccount).toEqual({ state: 'failed', error: 'invalid-response' })

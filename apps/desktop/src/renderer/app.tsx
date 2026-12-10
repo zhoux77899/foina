@@ -9,7 +9,7 @@ import { AddGlyph, SettingsGlyph } from "./icons";
 import { catalogs, type Messages } from "./messages";
 import { ModelSettings } from "./model-settings";
 import { ProjectRow, SessionContent, type ProjectSessions, type WorkspaceTarget } from "./session-navigation";
-import { Settings, SettingsSidebar } from "./settings";
+import { Settings, SettingsSidebar, type SettingsPage } from "./settings";
 import { WorkspaceTabs, type Pane } from "./workspace-tabs";
 
 function Sidebar({ state, branches, target, busy, messages, add, toggleProject, retryProject, draft, select,
@@ -81,7 +81,7 @@ function Sidebar({ state, branches, target, busy, messages, add, toggleProject, 
 export function App({ initialState, startupFailed = false }: { initialState: DesktopState; startupFailed?: boolean }) {
   const workspaceLabelId = useId();
   const [state, setState] = useState(initialState);
-  const [screen, setScreen] = useState<"workspace" | "settings">("workspace");
+  const [settingsPage, setSettingsPage] = useState<SettingsPage | null>(null);
   const [pane, setPane] = useState<Pane>("chat");
   const [target, setTarget] = useState<WorkspaceTarget | null>(null);
   const [branches, setBranches] = useState(() => new Map<string, ProjectSessions>());
@@ -100,11 +100,13 @@ export function App({ initialState, startupFailed = false }: { initialState: Des
   const dismissedReadWarning = useRef(false);
   const addButton = useRef<HTMLButtonElement>(null);
   const settingsButton = useRef<HTMLButtonElement>(null);
+  const modelSettingsShortcut = useRef<HTMLButtonElement>(null);
   const settingsBack = useRef<HTMLButtonElement>(null);
-  const workspaceFocus = useRef<"settings" | "add" | null>(null);
+  const workspaceFocus = useRef<"settings" | "model-settings" | "add" | null>(null);
   const messages = catalogs[state.language];
   const platform = window.foina?.platform;
-  const modelSurface = screen === "settings" ? "settings" : target?.kind;
+  const inSettings = settingsPage !== null;
+  const modelSurface = settingsPage ?? target?.kind;
   const conversationKey = target?.kind === "draft" ? target.draftId : target?.sessionId;
 
   const updateModels = useCallback((configuration: ModelConfiguration) => {
@@ -125,7 +127,7 @@ export function App({ initialState, startupFailed = false }: { initialState: Des
   }, [updateModels]);
 
   useEffect(() => {
-    if (modelSurface) refreshModels();
+    if (modelSurface && modelSurface !== "general") refreshModels();
   }, [modelSurface, refreshModels]);
 
   useEffect(() => {
@@ -141,14 +143,18 @@ export function App({ initialState, startupFailed = false }: { initialState: Des
   }, [state.language, messages.brand]);
 
   useLayoutEffect(() => {
-    if (screen === "settings") {
+    if (inSettings) {
       settingsBack.current?.focus({ preventScroll: true });
     } else if (workspaceFocus.current) {
-      const target = workspaceFocus.current === "settings" ? settingsButton.current : addButton.current;
+      const focus = {
+        add: addButton.current,
+        settings: settingsButton.current,
+        "model-settings": modelSettingsShortcut.current ?? settingsButton.current,
+      }[workspaceFocus.current];
       workspaceFocus.current = null;
-      target?.focus({ preventScroll: true });
+      focus?.focus({ preventScroll: true });
     }
-  }, [screen]);
+  }, [inSettings]);
 
   function updateDesktopState(next: DesktopState) {
     setState(next);
@@ -157,8 +163,13 @@ export function App({ initialState, startupFailed = false }: { initialState: Des
 
   function dismissToast(dismiss: () => void) {
     dismiss();
-    const target = screen === "settings" ? settingsBack.current : addButton.current;
+    const target = inSettings ? settingsBack.current : addButton.current;
     target?.focus({ preventScroll: true });
+  }
+
+  function openSettings(page: SettingsPage) {
+    workspaceFocus.current = page === "general" ? "settings" : "model-settings";
+    setSettingsPage(page);
   }
 
   function setBranch(workspaceId: string, branch?: ProjectSessions) {
@@ -349,7 +360,7 @@ export function App({ initialState, startupFailed = false }: { initialState: Des
       const outcome = await window.foina.pickWorkspace();
       if (outcome.status === "canceled") return;
       setStartupError(false);
-      setScreen("workspace");
+      setSettingsPage(null);
       if (outcome.status === "failed") {
         setFolderFailure(outcome.reason);
         return;
@@ -358,11 +369,11 @@ export function App({ initialState, startupFailed = false }: { initialState: Des
       updateDesktopState(outcome.state);
       const workspace = outcome.state.activeWorkspace;
       if (workspace) void loadProject(workspace.id, true);
-      if (screen === "settings") workspaceFocus.current = "add";
+      if (inSettings) workspaceFocus.current = "add";
       focusTarget = focusOnSuccess ?? focusTarget;
       setFolderFailure(null);
     } catch {
-      setScreen("workspace");
+      setSettingsPage(null);
       setFolderFailure("unknown");
     } finally {
       pending.current = false;
@@ -394,18 +405,18 @@ export function App({ initialState, startupFailed = false }: { initialState: Des
         <header className="window-bar">
           <div className="brand"><span className="brand-mark" aria-hidden="true" />{messages.brand}</div>
         </header>
-        {screen === "settings" ? (
+        {settingsPage ? (
           <>
             <SettingsSidebar
               messages={messages}
+              page={settingsPage}
+              selectPage={setSettingsPage}
               backRef={settingsBack}
-              back={() => {
-                workspaceFocus.current = "settings";
-                setScreen("workspace");
-              }}
+              back={() => setSettingsPage(null)}
             />
             <Settings
               messages={messages}
+              page={settingsPage}
               languagePreference={state.languagePreference}
               themePreference={state.themePreference}
               busy={busy}
@@ -429,7 +440,7 @@ export function App({ initialState, startupFailed = false }: { initialState: Des
               retryProject={(id, alreadyOpen) => void loadProject(id, alreadyOpen)}
               draft={(workspaceId) => void openDraft(workspaceId)}
               select={(workspaceId, sessionId) => void openSession(workspaceId, sessionId)}
-              openSettings={() => setScreen("settings")}
+              openSettings={() => openSettings("general")}
               addRef={addButton}
               settingsRef={settingsButton}
             />
@@ -465,7 +476,8 @@ export function App({ initialState, startupFailed = false }: { initialState: Des
                         onTitle={(title) => {
                           if (target.kind === "session") updateSessionTitle(target.workspaceId, target.sessionId, title);
                         }}
-                        openSettings={() => setScreen("settings")}
+                        openSettings={() => openSettings("model-providers")}
+                        settingsShortcutRef={modelSettingsShortcut}
                       >
                         <SessionContent target={target} messages={messages}
                           retry={(workspaceId, sessionId) => void openSession(workspaceId, sessionId)} />

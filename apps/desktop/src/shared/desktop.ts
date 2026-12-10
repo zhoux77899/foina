@@ -39,6 +39,7 @@ export type WorkspaceOpenResult =
 export type SessionSummary = Pick<Session, 'id' | 'title' | 'createdAt'>
 export type DesktopModelResult = Exclude<ModelCommandResult, { status: 'sign-in-started' }>
   | { status: 'sign-in-started'; attemptId: string }
+  | { status: 'draft-discovery-unavailable' }
 export type DesktopConversationEvent = { observationId: string } & (
   | { update: ConversationUpdate }
   | { error: 'unavailable' | 'legacy-runtime-active' }

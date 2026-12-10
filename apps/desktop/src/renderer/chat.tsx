@@ -1,7 +1,10 @@
-import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState, type Ref } from "react";
 import type { ConversationSnapshot, ConversationUpdate, ModelConfiguration, ModelRef, Run } from "../../../../packages/runtime/src/conversation";
 import type { SessionSummary } from "../shared/desktop";
-import { Button } from "./board-ui/buttons";
+import { Button, IconButton } from "./board-ui/buttons";
+import { Textarea } from "./board-ui/textarea";
+import { ChatErrorCard } from "./chat-error-card";
+import { SendGlyph, StopGlyph } from "./icons";
 import type { Messages } from "./messages";
 import { ModelPicker } from "./model-picker";
 
@@ -31,7 +34,7 @@ function applyUpdate(previous: ConversationSnapshot | null, event: ConversationU
 
 export function Conversation({
   workspaceId, sessionId, configuration, messages, children, initialText, onInput, onConsumed,
-  onAccepted, onTitle, openSettings, refreshModels,
+  onAccepted, onTitle, openSettings, settingsShortcutRef, refreshModels,
 }: {
   workspaceId: string;
   sessionId?: string;
@@ -44,6 +47,7 @@ export function Conversation({
   onAccepted: (session: SessionSummary) => void;
   onTitle: (title: string) => void;
   openSettings: () => void;
+  settingsShortcutRef?: Ref<HTMLButtonElement>;
   refreshModels: () => void;
 }) {
   const textLabel = useId();
@@ -51,14 +55,14 @@ export function Conversation({
   const [snapshot, setSnapshot] = useState<ConversationSnapshot | null>(null);
   const [draftModel, setDraftModel] = useState<ModelRef | undefined>();
   const [sending, setSending] = useState(false);
-  const [exporting, setExporting] = useState(false);
   const [changingModel, setChangingModel] = useState(false);
-  const [status, setStatus] = useState<string | null>(null);
+  const [notice, setNotice] = useState<{ kind: "error" | "status"; message: string } | null>(null);
   const [offline, setOffline] = useState<"unavailable" | "legacy-runtime-active" | null>(null);
   const [reconnect, setReconnect] = useState(0);
   const request = useRef<{ id: string; text: string; retryRunId?: string } | undefined>(undefined);
   const pending = useRef(false);
   const timeline = useRef<HTMLDivElement>(null);
+  const composer = useRef<HTMLDivElement>(null);
   const pinned = useRef(true);
   const titleObserver = useRef(onTitle);
   useLayoutEffect(() => { titleObserver.current = onTitle; }, [onTitle]);
@@ -104,11 +108,27 @@ export function Conversation({
     if (container && pinned.current) container.scrollTop = container.scrollHeight;
   }, [snapshot]);
 
+  useLayoutEffect(() => {
+    const container = timeline.current;
+    const footer = composer.current;
+    if (!container || !footer) return;
+
+    const reserveComposerSpace = () => {
+      container.style.setProperty("--composer-height", `${footer.getBoundingClientRect().height}px`);
+      if (pinned.current) container.scrollTop = container.scrollHeight;
+    };
+
+    reserveComposerSpace();
+    const observer = new ResizeObserver(reserveComposerSpace);
+    observer.observe(container, { box: "border-box" });
+    observer.observe(footer, { box: "border-box" });
+    return () => observer.disconnect();
+  }, []);
+
   const selected = draftModel ?? snapshot?.model ?? configuration?.recentModel ?? null;
   const runs = snapshot?.runs ?? [];
   const latest = runs.at(-1);
   const active = latest?.status === "running" ? latest : undefined;
-  const latestStatus = latest ? messages.runStatus[latest.status] : "";
   const canSend = Boolean(selected && !sending && !active && !offline && !changingModel && (!sessionId || snapshot));
 
   async function choose(model: ModelRef) {
@@ -119,9 +139,9 @@ export function Conversation({
     setChangingModel(true);
     try {
       await window.foina.setSessionModel(workspaceId, sessionId, model);
-      setStatus(null);
+      setNotice(null);
     } catch {
-      setStatus(messages.modelFailures["model-unavailable"]);
+      setNotice({ kind: "error", message: messages.modelFailures["model-unavailable"] });
     } finally {
       setChangingModel(false);
     }
@@ -130,7 +150,7 @@ export function Conversation({
   async function send(prompt: string, retry?: Run) {
     if (!canSend || !prompt.trim() || pending.current) return;
     pending.current = true;
-    setStatus(null);
+    setNotice(null);
     setSending(true);
     if (!request.current || request.current.text !== prompt || request.current.retryRunId !== retry?.id) {
       request.current = { id: crypto.randomUUID(), text: prompt, retryRunId: retry?.id };
@@ -152,10 +172,11 @@ export function Conversation({
           ? { ...previous, runs: [...previous.runs, result.run] }
           : previous);
       } else {
-        setStatus(result.status === "busy" ? messages.runBusy : messages.modelFailures[result.reason]);
+        setNotice(result.status === "busy" ? { kind: "status", message: messages.runBusy }
+          : { kind: "error", message: messages.modelFailures[result.reason] });
       }
     } catch {
-      setStatus(messages.submitFailed);
+      setNotice({ kind: "error", message: messages.submitFailed });
     } finally {
       pending.current = false;
       setSending(false);
@@ -166,66 +187,70 @@ export function Conversation({
     if (!sessionId) return;
     try {
       await window.foina.cancelRun(workspaceId, sessionId, run.id);
+      setNotice((current) => current?.message === messages.stopFailed ? null : current);
     } catch {
-      setStatus(messages.stopFailed);
+      setNotice({ kind: "error", message: messages.stopFailed });
     }
   }
 
-  async function exportSession() {
-    if (!sessionId || exporting) return;
-    setExporting(true);
-    const result = await window.foina.exportConversation(workspaceId, sessionId).catch(() => "failed" as const);
-    if (result !== "canceled") setStatus(result === "saved" ? messages.exportSaved : messages.exportFailed);
-    setExporting(false);
-  }
-
   const messageList = snapshot?.messages ?? [];
+  const runsById = new Map(runs.map((run) => [run.id, run]));
   const latestUser = messageList.find((message) => message.id === latest?.userMessageId);
-  const canRetry = latest && ["failed", "canceled", "interrupted"].includes(latest.status);
+  const canRetry = latest && latest.status !== "completed" && latest.status !== "running";
+  const composerStatus = notice?.kind === "status" ? notice.message : active && !notice ? messages.runStatus.running : null;
+  const reconnectButton = offline && (
+    <Button className="action" onClick={() => setReconnect((current) => current + 1)}>{messages.retry}</Button>
+  );
   return (
     <div className="conversation" data-testid="conversation">
-      <div className="conversation-scroll" ref={timeline} onScroll={(event) => {
+      {children}
+      <div className="conversation-scroll" data-testid="conversation-scroll" ref={timeline} onScroll={(event) => {
         const section = event.currentTarget;
         pinned.current = section.scrollHeight - section.scrollTop - section.clientHeight < 48;
       }}>
-        {children}
         <ol className="conversation-messages" data-testid="conversation-messages">
           {messageList.map((message) => {
-            const run = message.role === "assistant" ? runs.find((item) => item.id === message.runId) : undefined;
+            const run = message.role === "assistant" ? runsById.get(message.runId) : undefined;
             if (run?.status === "running" && !message.text) return null;
             return (
               <li key={message.id} className="conversation-message" data-role={message.role}>
-                <p className="message-sender">{message.role === "user" ? messages.you : messages.brand}</p>
+                <span className="sr-only">{message.role === "user" ? messages.userMessage : messages.assistantMessage}</span>
                 {message.text && <p className="message-text">{message.text}</p>}
-                {run?.failure && <p className="conversation-feedback">{messages.modelFailures[run.failure]}</p>}
-                {run && run.status !== "running" && run.status !== "completed" && (
-                  <p className="conversation-feedback">{messages.runStatus[run.status]}</p>
+                {(run?.status === "failed" || run?.status === "interrupted") && (
+                  <ChatErrorCard message={messages.runStatus[run.status]} announce={run.id === latest?.id}
+                    detail={run.failure ? messages.modelFailures[run.failure] : undefined} />
+                )}
+                {run?.status === "canceled" && (
+                  <p className="conversation-feedback" role={run.id === latest?.id ? "status" : undefined}>
+                    {messages.runStatus.canceled}
+                  </p>
                 )}
               </li>
             );
           })}
         </ol>
       </div>
-      <div className="composer" data-testid={sessionId ? undefined : "session-draft"}>
-        {offline && (
-          <div className="composer-feedback" role="status">
-            <span>{offline === "legacy-runtime-active" ? messages.legacyRuntime : messages.observationLost}</span>
-            <Button className="action" onClick={() => setReconnect((current) => current + 1)}>{messages.retry}</Button>
+      <div className="composer" ref={composer} data-testid={sessionId ? undefined : "session-draft"}>
+        {offline === "legacy-runtime-active" && (
+          <ChatErrorCard message={messages.legacyRuntime}>{reconnectButton}</ChatErrorCard>
+        )}
+        {offline === "unavailable" && (
+          <div className="composer-feedback">
+            <span role="status">{messages.observationLost}</span>
+            {reconnectButton}
           </div>
         )}
-        <div className="composer-feedback" role="status">
-          {status ?? (latest?.status === "completed" || active ? latestStatus : null)}
-        </div>
-        <p className="sr-only" role="status">
-          {canRetry && latestStatus} {latest?.failure ? messages.modelFailures[latest.failure] : null}
-        </p>
+        <div className="composer-feedback" role="status">{composerStatus}</div>
+        {notice?.kind === "error" && <ChatErrorCard message={notice.message} />}
         <form className="composer-form" onSubmit={(event) => { event.preventDefault(); void send(text); }}>
-          <label id={textLabel} className="sr-only" htmlFor={`${textLabel}-input`}>{messages.prompt}</label>
-          <textarea
-            id={`${textLabel}-input`}
+          <label className="sr-only" htmlFor={textLabel}>{messages.prompt}</label>
+          <Textarea
+            id={textLabel}
+            className="composer-input"
             data-testid="chat-prompt"
             placeholder={messages.prompt}
-            rows={2}
+            autoResize
+            rows={1}
             value={text}
             readOnly={sending}
             onChange={(event) => {
@@ -240,25 +265,22 @@ export function Conversation({
             }}
           />
           <div className="composer-actions">
-            <ModelPicker configuration={configuration} selected={selected} messages={messages} pending={changingModel}
-              onChange={(model) => void choose(model)} />
             {(!selected || latest?.failure) && (
-              <Button className="action" onClick={openSettings}>{messages.configureModels}</Button>
+              <Button className="action" ref={settingsShortcutRef} onClick={openSettings}>{messages.configureModels}</Button>
+            )}
+            {canRetry && latestUser && (
+              <Button className="action" disabled={!canSend} onClick={() => void send(latestUser.text, latest)}>
+                {messages.retry}
+              </Button>
             )}
             <div className="composer-end">
-              {sessionId && snapshot && (
-                <Button className="action composer-export" disabled={exporting} onClick={() => void exportSession()}>
-                  {messages.exportJsonl}
-                </Button>
-              )}
-              {canRetry && latestUser && (
-                <Button className="action" disabled={!canSend} onClick={() => void send(latestUser.text, latest)}>
-                  {messages.retry}
-                </Button>
-              )}
+              <ModelPicker configuration={configuration} selected={selected} messages={messages} pending={changingModel}
+                variant="ghost" onChange={(model) => void choose(model)} />
               {active
-                ? <Button className="action composer-primary" onClick={() => void stop(active)}>{messages.stop}</Button>
-                : <Button className="action composer-primary" type="submit" disabled={!canSend || !text.trim()}>{messages.send}</Button>}
+                ? <IconButton className="action icon-action composer-primary" icon={StopGlyph} label={messages.stop}
+                  onClick={() => void stop(active)} />
+                : <IconButton className="action icon-action composer-primary" icon={SendGlyph} label={messages.send}
+                  type="submit" disabled={!canSend || !text.trim()} />}
             </div>
           </div>
         </form>

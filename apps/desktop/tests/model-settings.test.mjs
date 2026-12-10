@@ -42,6 +42,24 @@ async function launch(t) {
   });
 
   await mkdir(userData);
+  await runtime.client.connect();
+  await writeFile(join(runtime.directory, "chatgpt-auth.json"), JSON.stringify({
+    hostId: "urn:uuid:52896f95-fdd9-4099-73f1-7ba7d470cec3",
+    registrations: [
+      {
+        id: "account-with-email", name: "Saved display name", email: "subscriber@example.test", state: "signed-out",
+        clientId: "email-fixture", subject: "example-user",
+      },
+      {
+        id: "second-account-with-email", name: "Second saved display name", email: "subscriber@example.test", state: "signed-out",
+        clientId: "second-email-fixture", subject: "example-user",
+      },
+      {
+        id: "account-without-email", name: "Legacy account", state: "signed-out",
+        clientId: "legacy-fixture", subject: "legacy-user",
+      },
+    ],
+  }), { mode: 0o600 });
   await writeFile(join(userData, "preferences.json"), JSON.stringify({ version: 1, languagePreference: "en", recentWorkspaces: [] }));
   const entry = join(directory, "test-main.cjs");
   await writeFile(entry, [
@@ -113,53 +131,159 @@ test("edits model settings in Electron without exposing provider or ChatGPT cred
   });
 
   await window.getByTestId("settings-open").click();
+  const generalPage = window.getByTestId("settings-general");
+  const providerPage = window.getByTestId("settings-model-providers");
+  await providerPage.click();
   const settings = window.getByTestId("model-settings");
   const editor = settings.getByTestId("model-provider-editor");
-  await settings.getByTestId("add-model-provider").click();
-  await editor.getByLabel("Provider name", { exact: true }).fill("Local API");
-  await editor.getByLabel("API base URL", { exact: true }).fill(baseUrl);
-  await editor.getByLabel("API key", { exact: true }).and(editor.locator('input[type="password"]')).fill(firstKey);
-  await editor.getByTestId("discover-provider-models").click();
-  await editor.getByTestId("provider-discovered-models").click();
-  await window.getByRole("option", { name: "model-a", exact: true }).click();
-  const manual = editor.getByLabel("Model ID", { exact: true });
-  await manual.fill("model-b");
-  await manual.press("Enter");
-  await editor.getByRole("button", { name: "Save provider", exact: true }).click();
-  await expect(editor).toHaveCount(0);
-  await expect(settings.getByText("API key configured", { exact: true })).toBeVisible();
+  const save = editor.getByRole("button", { name: "Save", exact: true });
+  const discover = editor.getByTestId("discover-provider-models");
+  const password = editor.locator('input[type="password"]');
+  const endpoint = editor.getByLabel("API base URL", { exact: true });
+  const providerName = editor.getByLabel("Provider name", { exact: true });
+  const existingProviders = async () => {
+    const { configuration } = await runtime.observer.modelCommand({ action: "configuration" });
+    return configuration.connections.filter(({ kind }) => kind === "custom");
+  };
+  await expect(window.getByRole("heading", { name: "Model Providers", exact: true })).toHaveCSS("font-size", "16px");
+  const subscription = settings.getByTestId("model-provider-card");
+  const subscriptionTitle = settings.getByRole("heading", { name: "ChatGPT", exact: true });
+  await expect(subscriptionTitle).toHaveCSS("font-size", "14px");
+  await expect(subscriptionTitle).toHaveCSS("font-weight", "400");
+  await expect(subscription.getByRole("heading", { name: "ChatGPT", exact: true })).toHaveCount(0);
+  await expect(subscription.getByTestId("chatgpt-sign-in")).toHaveCount(0);
+  await expect(subscription).toHaveCSS("corner-top-left-shape", "superellipse(1.1)");
+  await expect(subscription).toHaveCSS("border-top-left-radius", "12px");
+  await expect(subscription).toHaveCSS("padding", "12px");
+  const accounts = subscription.getByTestId("subscription-account-row");
+  await expect(accounts.getByText("subscriber@example.test · account-with-email", { exact: true })).toBeVisible();
+  await expect(accounts.getByText("subscriber@example.test · second-account-with-email", { exact: true })).toBeVisible();
+  await expect(accounts.getByText("legacy-user", { exact: true })).toBeVisible();
+  await expect(accounts.filter({ hasText: /Saved display name|Legacy account/i })).toHaveCount(0);
+  await expect(accounts.getByTestId("connection-check-toggle")).toHaveCount(0);
 
-  async function check(model) {
-    await settings.getByTestId("check-model-picker").click();
-    await window.getByRole("option", { name: `${model} · Local API`, exact: true }).click();
-    await settings.getByTestId("check-model-connection").click();
+  async function openNew(name, key = "") {
+    await settings.getByTestId("add-model-provider").click();
+    await providerName.fill(name);
+    await endpoint.fill(baseUrl);
+    if (key) await password.fill(key);
   }
 
-  await check("model-a");
-  await expect(settings.getByText("The model replied successfully.", { exact: true })).toBeVisible();
-  await check("model-b");
-  await expect(settings.getByRole("alert")).toHaveText("The provider reached a limit. Check your usage or try again later.");
-
-  await settings.getByRole("button", { name: "Edit", exact: true }).click();
-  const secret = editor.getByLabel("New API key", { exact: true });
-  await expect(secret).toHaveValue("");
-  await secret.fill(replacementKey);
-  await editor.getByRole("button", { name: "Save provider", exact: true }).click();
+  await openNew("Discarded preview", firstKey);
+  await expect(save).toHaveCSS("font-weight", "400");
+  await generalPage.click();
+  await expect(editor).toBeHidden();
+  await providerPage.click();
+  await expect(providerName).toHaveValue("Discarded preview");
+  await expect(endpoint).toHaveValue(baseUrl);
+  await discover.click();
+  await expect(editor.getByTestId("provider-discovered-models")).toBeVisible();
+  assert.deepEqual(await existingProviders(), []);
+  await editor.getByRole("button", { name: "Cancel", exact: true }).click();
   await expect(editor).toHaveCount(0);
-  await settings.getByTestId("check-model-connection").click();
-  await expect(settings.getByText("The model replied successfully.", { exact: true })).toBeVisible();
-  assert.deepEqual(requests, [
-    { authorization: `Bearer ${firstKey}`, model: "catalog" },
-    { authorization: `Bearer ${firstKey}`, model: "model-a" },
-    { authorization: `Bearer ${firstKey}`, model: "model-b" },
-    { authorization: `Bearer ${replacementKey}`, model: "model-b" },
-  ]);
+  assert.deepEqual(await existingProviders(), []);
+
+  await openNew("Local API", firstKey);
+  await discover.click();
+  await editor.getByTestId("provider-discovered-models").click();
+  await window.getByRole("option", { name: "model-a", exact: true }).click();
+  await editor.getByTestId("add-provider-model-id").click();
+  const manual = editor.getByLabel("Model ID", { exact: true }).last();
+  await expect(manual).toBeFocused();
+  await manual.fill("model-b");
+  await manual.press("Enter");
+  await save.click();
+  await expect(editor).toHaveCount(0);
+  const local = settings.getByTestId("custom-provider-row").filter({ hasText: "Local API" });
+  await expect(local.getByRole("heading", { name: "Local API", exact: true })).toHaveCSS("font-weight", "400");
+  await expect(local.getByText("API key configured", { exact: true })).toBeVisible();
+  const connectionToggle = local.getByTestId("connection-check-toggle");
+  const connectionPanel = local.getByTestId("connection-check-panel");
+  await expect(connectionToggle).toHaveAttribute("aria-expanded", "false");
+  await expect(connectionPanel).toBeHidden();
+  await connectionToggle.hover();
+  await expect(connectionToggle).toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
+  await expect(connectionToggle).toHaveCSS("box-shadow", "none");
+
+  async function check(row, model) {
+    const toggle = row.getByTestId("connection-check-toggle");
+    if (await toggle.getAttribute("aria-expanded") !== "true") await toggle.click();
+    if (model) {
+      await row.getByTestId("check-model-picker").click();
+      await window.getByRole("option", { name: new RegExp(`^${model}.*Local API`) }).click();
+    }
+    await row.getByTestId("check-model-connection").click();
+  }
+
+  await openNew("Keyless API");
+  await discover.click();
+  await editor.getByTestId("provider-discovered-models").click();
+  await window.getByRole("option", { name: "model-a", exact: true }).click();
+  await save.click();
+  const keyless = settings.getByTestId("custom-provider-row").filter({ hasText: "Keyless API" });
+  await expect(keyless.getByText("No API key", { exact: true })).toBeVisible();
+  await expect(settings.locator(".model-provider-card")).toHaveCount(3);
+  assert.deepEqual(requests.at(-1), { authorization: undefined, model: "catalog" });
+
+  const success = "The model replied successfully.";
+  await connectionToggle.press("Space");
+  await expect(connectionToggle).toBeFocused();
+  await expect(connectionToggle).toHaveAttribute("aria-expanded", "true");
+  await expect(connectionPanel).toBeVisible();
+  await check(local, "model-a");
+  await expect(local.getByText(success, { exact: true })).toBeVisible();
+  assert.deepEqual(requests.at(-1), { authorization: `Bearer ${firstKey}`, model: "model-a" });
+  const checks = requests.length;
+  await connectionToggle.press("Enter");
+  await expect(connectionPanel).toBeHidden();
+  await connectionToggle.press("Enter");
+  await expect(local.getByText(success, { exact: true })).toBeVisible();
+  assert.equal(requests.length, checks);
+  await expect(keyless.getByText(success, { exact: true })).toHaveCount(0);
+  await check(local, "model-b");
+  await expect(local.getByRole("alert")).toHaveText("The provider reached a limit. Check your usage or try again later.");
+  await expect(keyless.getByRole("alert")).toHaveCount(0);
+
+  await local.getByRole("button", { name: "Edit", exact: true }).click();
+  await expect(password).toHaveValue("");
+  await endpoint.fill(`${baseUrl}/different`);
+  await expect(discover).toBeDisabled();
+  await expect(save).toBeDisabled();
+  await endpoint.fill(baseUrl);
+  await providerName.fill("Local API renamed");
+  await save.click();
+  await expect(local).toContainText("Local API renamed");
+  await check(local, "model-a");
+  await expect(local.getByText(success, { exact: true })).toBeVisible();
+  assert.deepEqual(requests.at(-1), { authorization: `Bearer ${firstKey}`, model: "model-a" });
+
+  await local.getByRole("button", { name: "Edit", exact: true }).click();
+  await password.fill(replacementKey);
+  await save.click();
+  await expect(editor).toHaveCount(0);
+  await check(local, "model-b");
+  await expect(local.getByText(success, { exact: true })).toBeVisible();
+  assert.deepEqual(requests.at(-1), { authorization: `Bearer ${replacementKey}`, model: "model-b" });
+
+  await local.getByRole("button", { name: "Edit", exact: true }).click();
+  await editor.getByRole("button", { name: /remove.*(?:api )?key/i }).click();
+  await editor.getByRole("button", { name: "Keep saved key", exact: true }).click();
+  await editor.getByRole("button", { name: /remove.*(?:api )?key/i }).click();
+  await save.click();
+  await expect(local.getByText("No API key", { exact: true })).toBeVisible();
+  await check(local, "model-a");
+  await expect(local.getByText(success, { exact: true })).toBeVisible();
+  assert.deepEqual(requests.at(-1), { authorization: undefined, model: "model-a" });
 
   const result = await window.evaluate(() => window.foina.modelCommand({ action: "start-sign-in" }));
   assert.equal(result.status, "sign-in-started");
   assert.deepEqual(Object.keys(result).sort(), ["attemptId", "status"]);
   assert.deepEqual(await window.evaluate((attemptId) => window.foina.modelCommand({ action: "cancel-sign-in", attemptId }), result.attemptId), { status: "canceled" });
   await settings.getByTestId("chatgpt-sign-in").click();
+  await expect(settings.getByText("Complete sign-in in your browser.", { exact: true })).toBeVisible();
+  await generalPage.click();
+  await expect(settings).toBeHidden();
+  await providerPage.click();
   await expect(settings.getByText("Complete sign-in in your browser.", { exact: true })).toBeVisible();
   await settings.getByRole("button", { name: "Cancel", exact: true }).click();
   await expect(settings.getByText("Sign-in canceled.", { exact: true })).toBeVisible();

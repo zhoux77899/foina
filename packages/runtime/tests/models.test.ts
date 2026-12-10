@@ -129,6 +129,46 @@ test('provider metadata and recent references survive service restart without ex
   expect(await readdir(join(directory, 'provider-credentials'))).toEqual([])
 })
 
+test('previews provider drafts without writing configuration or sending a saved key to a changed endpoint', async () => {
+  const { service, save, directory, configurationDirectory } = await fixture()
+  const requests: { path: string; key: string | null }[] = []
+  const origin = serve((request) => {
+    requests.push({ path: new URL(request.url).pathname, key: request.headers.get('authorization') })
+    return Response.json({ data: [{ id: 'discovered' }, { id: secret }] })
+  })
+  const provider: CustomProviderInput = {
+    label: 'Draft', protocol: 'openai-completions', baseUrl: `${origin}/v1`, auth: 'api-key', apiKey: secret, models: [],
+  }
+  const preview = (changes: Partial<CustomProviderInput> = {}) => service.execute({
+    action: 'discover-provider-draft', provider: { ...provider, ...changes },
+  })
+  const catalog = { status: 'models', models: [{ id: 'discovered', label: 'discovered' }] }
+  await expect(preview()).resolves.toEqual(catalog)
+  await expect(readdir(configurationDirectory)).rejects.toMatchObject({ code: 'ENOENT' })
+  await expect(readdir(join(directory, 'provider-credentials'))).rejects.toMatchObject({ code: 'ENOENT' })
+
+  const saved = await save(provider.baseUrl, provider.protocol, { auth: 'api-key', apiKey: secret })
+  const configPath = join(configurationDirectory, 'providers.json')
+  const originalConfig = await readFile(configPath, 'utf8')
+  const credentialsPath = join(directory, 'provider-credentials')
+  const credentials = await readdir(credentialsPath)
+  const credentialPath = join(credentialsPath, credentials[0])
+  const originalCredential = await readFile(credentialPath, 'utf8')
+  const existing = { id: saved.connectionId, apiKey: undefined }
+  await expect(preview({ ...existing, baseUrl: `${provider.baseUrl}/` })).resolves.toEqual(catalog)
+  await expect(preview({ ...existing, baseUrl: `${origin}/other` })).resolves.toEqual({ status: 'failed', reason: 'missing-credentials' })
+  await expect(preview({ ...existing, protocol: 'openai-responses' })).resolves.toEqual({ status: 'failed', reason: 'missing-credentials' })
+  await expect(preview({ ...existing, auth: 'none', baseUrl: `${origin}/other` })).resolves.toMatchObject({ status: 'models' })
+  expect(requests).toEqual([
+    { path: '/v1/models', key: `Bearer ${secret}` },
+    { path: '/v1/models', key: `Bearer ${secret}` },
+    { path: '/other/models', key: null },
+  ])
+  expect(await readFile(configPath, 'utf8')).toBe(originalConfig)
+  expect(await readFile(credentialPath, 'utf8')).toBe(originalCredential)
+  expect(await readdir(credentialsPath)).toEqual(credentials)
+})
+
 test('live tests refuse redirects and expose a stable failure code for provider errors', async () => {
   const { service, save } = await fixture()
   let forwarded = 0

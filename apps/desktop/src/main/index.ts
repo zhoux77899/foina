@@ -12,6 +12,7 @@ import {
 } from 'electron'
 import { createRuntimeClient, type Session } from '../../../../packages/runtime/src/client'
 import type { ModelCommand, ModelRef } from '../../../../packages/runtime/src/conversation'
+import { parseModelCommand, RuntimeError } from '../../../../packages/runtime/src/protocol'
 import {
   desktopChannel,
   desktopTitleBarHeight,
@@ -225,9 +226,16 @@ async function start(): Promise<void> {
     const session = await requireSession(workspaceId, sessionId)
     await runtime.setSessionModel(session.id, model)
   })
-  ipcMain.handle(desktopChannel.modelCommand, async (event, command: ModelCommand) => {
+  ipcMain.handle(desktopChannel.modelCommand, async (event, input: ModelCommand) => {
     requireAppWindow(event)
-    const result = await runtime.modelCommand(command)
+    const command = parseModelCommand(input)
+    if (!command) return { status: 'failed', reason: 'invalid-configuration' }
+    const result = await runtime.modelCommand(command).catch((error: unknown) => {
+      if (command.action === 'discover-provider-draft' && error instanceof RuntimeError && error.code === 'invalid-request') {
+        return { status: 'draft-discovery-unavailable' } as const
+      }
+      throw error
+    })
     if (result.status !== 'sign-in-started') return result
 
     try {

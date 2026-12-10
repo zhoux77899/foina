@@ -31,6 +31,7 @@ export interface ChatGptAccount {
   id: string
   name: string
   email?: string
+  readonly accountId?: string
   state: 'connected' | 'reauthorization-required' | 'signed-out'
 }
 
@@ -52,7 +53,7 @@ interface Credentials {
   refreshAfter: number
 }
 
-interface Registration extends ChatGptAccount {
+interface Registration extends Omit<ChatGptAccount, 'accountId'> {
   clientId: string
   subject: string
   credentials?: Credentials
@@ -89,8 +90,8 @@ const callbackMessages = {
   },
 }
 
-function publicAccount({ id, name, email, state }: Registration): ChatGptAccount {
-  return { id, name, ...(email ? { email } : {}), state }
+function publicAccount({ id, name, email, subject, state }: Registration): ChatGptAccount {
+  return { id, name, ...(email ? { email } : {}), accountId: subject, state }
 }
 
 function randomValue() {

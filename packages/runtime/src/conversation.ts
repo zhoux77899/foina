@@ -38,6 +38,8 @@ export interface ChatGptConnection {
   kind: 'chatgpt'
   id: string
   label: string
+  email?: string
+  readonly accountId?: string
   credential: 'configured' | 'missing'
   models: ModelOption[]
 }
@@ -62,6 +64,7 @@ export type ModelCommand =
   | { action: 'save-provider'; provider: CustomProviderInput }
   | { action: 'remove-provider'; connectionId: string }
   | { action: 'discover-models'; connectionId: string }
+  | { action: 'discover-provider-draft'; provider: CustomProviderInput }
   | { action: 'check-connection'; model: ModelRef }
   | { action: 'start-sign-in'; connectionId?: string }
   | { action: 'sign-in-status' | 'cancel-sign-in'; attemptId: string }

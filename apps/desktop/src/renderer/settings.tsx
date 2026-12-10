@@ -2,25 +2,54 @@ import type { ReactNode, Ref } from "react";
 import { isLanguagePreference, isThemePreference, type LanguagePreference, type ThemePreference } from "../shared/desktop";
 import { Button } from "./board-ui/buttons";
 import { Select, SelectItem } from "./board-ui/select";
-import { BackGlyph, LanguageGlyph, ThemeGlyph } from "./icons";
+import { BackGlyph, LanguageGlyph, ModelProvidersGlyph, SettingsGlyph, ThemeGlyph } from "./icons";
 import type { Messages } from "./messages";
 
-export function SettingsSidebar({ messages, back, backRef }: {
+const settingsPages = ["general", "model-providers"] as const;
+export type SettingsPage = typeof settingsPages[number];
+
+const pageDetails = {
+  general: { label: "settingsGeneral", Icon: SettingsGlyph },
+  "model-providers": { label: "settingsModelProviders", Icon: ModelProvidersGlyph },
+} as const;
+
+export function SettingsSidebar({ messages, page, selectPage, back, backRef }: {
   messages: Messages;
+  page: SettingsPage;
+  selectPage: (page: SettingsPage) => void;
   back: () => void;
   backRef: Ref<HTMLButtonElement>;
 }) {
   return (
-    <aside className="settings-rail" aria-labelledby="settings-heading" data-testid="settings-sidebar">
+    <nav className="settings-rail" aria-labelledby="settings-navigation-title" data-testid="settings-sidebar">
+      <span className="sr-only" id="settings-navigation-title">{messages.settings}</span>
       <Button className="action settings-back" data-testid="settings-back" ref={backRef} onClick={back}>
         <span className="action-content"><BackGlyph />{messages.back}</span>
       </Button>
-    </aside>
+      <ul className="settings-navigation">
+        {settingsPages.map((id) => {
+          const { label, Icon } = pageDetails[id];
+          return (
+            <li key={id}>
+              <Button
+                className="action settings-navigation-button"
+                data-testid={`settings-${id}`}
+                aria-current={page === id ? "page" : undefined}
+                onClick={() => selectPage(id)}
+              >
+                <span className="action-content"><Icon />{messages[label]}</span>
+              </Button>
+            </li>
+          );
+        })}
+      </ul>
+    </nav>
   );
 }
 
-export function Settings({ messages, languagePreference, themePreference, busy, changeLanguage, changeTheme, children }: {
+export function Settings({ messages, page, languagePreference, themePreference, busy, changeLanguage, changeTheme, children }: {
   messages: Messages;
+  page: SettingsPage;
   languagePreference: LanguagePreference;
   themePreference: ThemePreference;
   busy: boolean;
@@ -29,10 +58,10 @@ export function Settings({ messages, languagePreference, themePreference, busy, 
   children?: ReactNode;
 }) {
   return (
-    <main className="surface settings" aria-labelledby="settings-heading" data-testid="settings-page">
-      <h1 className="sr-only" id="settings-heading">{messages.settings}</h1>
-      <div className="settings-content">
+    <main className="surface settings" aria-labelledby={`settings-${page}-title`} data-testid="settings-page">
+      <div className="settings-content" hidden={page !== "general"}>
         <div className="settings-sheet">
+          <h1 className="settings-title" id="settings-general-title">{messages.settingsGeneral}</h1>
           <div className="setting-row">
             <span className="setting-label" id="theme-label"><ThemeGlyph />{messages.theme}</span>
             <Select
@@ -61,6 +90,11 @@ export function Settings({ messages, languagePreference, themePreference, busy, 
               <SelectItem id="zh-Hans" textValue={messages.simplifiedChinese}><span lang="zh-Hans">{messages.simplifiedChinese}</span></SelectItem>
             </Select>
           </div>
+        </div>
+      </div>
+      <div className="settings-content" hidden={page !== "model-providers"}>
+        <div className="settings-sheet">
+          <h1 className="settings-title" id="settings-model-providers-title">{messages.settingsModelProviders}</h1>
           {children}
         </div>
       </div>

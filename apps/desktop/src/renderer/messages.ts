@@ -6,20 +6,17 @@ export interface Messages extends ConversationMessages {
   projects: string;
   add: string;
   settings: string;
+  settingsGeneral: string;
+  settingsModelProviders: string;
   workspace: string;
   chat: string;
   editor: string;
-  projectSessions: (name: string) => string;
-  newSession: string;
-  loadingSessions: string;
-  sessionListError: string;
-  openingSession: string;
-  sessionOpenError: string;
-  sessionId: string;
-  copy: string;
-  copySessionId: string;
-  sessionIdCopied: string;
-  sessionCopyError: string;
+  projectChats: (name: string) => string;
+  newChat: string;
+  loadingChats: string;
+  chatListError: string;
+  openingChat: string;
+  chatOpenError: string;
   language: string;
   theme: string;
   lightTheme: string;
@@ -44,20 +41,17 @@ export const catalogs: Record<AppLanguage, Messages> = {
     projects: "Projects",
     add: "Add project",
     settings: "Settings",
+    settingsGeneral: "General",
+    settingsModelProviders: "Model Providers",
     workspace: "Workspace",
     chat: "Chat",
     editor: "Editor",
-    projectSessions: (name) => `Sessions in ${name}`,
-    newSession: "New session",
-    loadingSessions: "Loading sessions…",
-    sessionListError: "Could not load sessions.",
-    openingSession: "Opening session…",
-    sessionOpenError: "Could not open the session.",
-    sessionId: "Session ID",
-    copy: "Copy",
-    copySessionId: "Copy session ID",
-    sessionIdCopied: "Session ID copied.",
-    sessionCopyError: "Could not copy the session ID.",
+    projectChats: (name) => `Chats in ${name}`,
+    newChat: "New chat",
+    loadingChats: "Loading chats…",
+    chatListError: "Could not load chats.",
+    openingChat: "Opening chat…",
+    chatOpenError: "Could not open the chat.",
     language: "Language",
     theme: "Theme",
     lightTheme: "Light",
@@ -89,20 +83,17 @@ export const catalogs: Record<AppLanguage, Messages> = {
     projects: "项目",
     add: "添加项目",
     settings: "设置",
+    settingsGeneral: "常规",
+    settingsModelProviders: "模型供应商",
     workspace: "工作区",
-    chat: "对话",
+    chat: "聊天",
     editor: "编辑器",
-    projectSessions: (name) => `${name}的会话`,
-    newSession: "新建会话",
-    loadingSessions: "正在加载会话…",
-    sessionListError: "无法加载会话。",
-    openingSession: "正在打开会话…",
-    sessionOpenError: "无法打开该会话。",
-    sessionId: "会话 ID",
-    copy: "复制",
-    copySessionId: "复制会话 ID",
-    sessionIdCopied: "已复制会话 ID。",
-    sessionCopyError: "无法复制会话 ID。",
+    projectChats: (name) => `${name}的聊天`,
+    newChat: "新建聊天",
+    loadingChats: "正在加载聊天…",
+    chatListError: "无法加载聊天。",
+    openingChat: "正在打开聊天…",
+    chatOpenError: "无法打开该聊天。",
     language: "语言",
     theme: "主题",
     lightTheme: "浅色",

@@ -111,6 +111,8 @@ function isModelConfiguration(value: unknown): value is ModelConfiguration {
       if (!isRecord(connection) || !validText(connection.id) || !validText(connection.label)
         || !isModelList(connection.models)) return false
       if (connection.kind === 'chatgpt') return ['configured', 'missing'].includes(connection.credential as string)
+        && (connection.email === undefined || (validText(connection.email) && connection.email.length <= 320))
+        && (connection.accountId === undefined || (validText(connection.accountId) && connection.accountId.length <= 512))
       return connection.kind === 'custom' && isModelProtocol(connection.protocol) && validText(connection.baseUrl)
         && ['api-key', 'none'].includes(connection.auth as string)
         && ['configured', 'missing', 'none'].includes(connection.credential as string)
@@ -138,7 +140,8 @@ export function parseModelCommand(value: unknown): ModelCommand | undefined {
   const action = value.action
   switch (action) {
     case 'configuration': return { action }
-    case 'save-provider': {
+    case 'save-provider':
+    case 'discover-provider-draft': {
       const provider = value.provider
       if (!isRecord(provider) || !validText(provider.label) || !isModelProtocol(provider.protocol)
         || !isModelList(provider.models) || !validText(provider.baseUrl)

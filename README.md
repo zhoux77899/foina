@@ -5,7 +5,7 @@
   <img src="apps/desktop/resources/foina.png" width="64" height="64" alt="Foina leaping stone marten">
 </picture>
 
-Foina is an independent agent harness for developers, named after the stone marten (*Martes foina*). Open a local workspace in the desktop app and work with a model in a Session.
+Foina is an independent agent harness for developers, named after the stone marten (*Martes foina*). Open a local workspace in the desktop app and chat with an agent.
 
 ## Run the desktop app
 
@@ -17,17 +17,17 @@ bun run setup:desktop
 bun run dev
 ```
 
-`bun run setup:desktop` downloads the Electron binary. The app connects to the local Foina Runtime when you open your first project. Browsing Sessions requires no model credentials.
+`bun run setup:desktop` downloads the Electron binary. The app connects to the local Foina Runtime when you open your first project. Browsing saved chats requires no model credentials.
 
-Choose **Add project** in the sidebar and pick a folder. Select a project to browse its Sessions, or choose **New session** beside the project name. The first message saves the draft and starts the reply and title generation. Use **Stop** to keep the visible reply and end the current Run. Select **Export JSONL** to save the conversation to a file.
+Choose **Add project** in the sidebar and pick a folder. Select a project to browse its chats, or choose **New chat** beside the project name. The first message saves the chat and starts generating a reply and title. Use **Stop** to end the current reply and keep the text already shown.
 
-On your next launch, expand a saved project and select a Session to reopen it with its history and model selection. New Sessions start with the most recently used model. You can change the model before the next send. On a provider change the selected provider receives the completed conversation as context for that request.
+On your next launch, expand a saved project and select a chat to reopen it with its history and model selection. New chats start with the most recently used model. You can change the model before sending your next message. When you switch providers, the new provider receives the previous chat messages as context for that request.
 
 ### Connect a model
 
-Open **Settings** and go to **Models**. Choose **Sign in with ChatGPT** to connect an account, grant access to plan usage in your browser, and load the models available to that account. Or select **Add provider** and enter the provider's name, API base URL, protocol, and API key if required. Foina supports OpenAI Chat Completions, OpenAI Responses, Anthropic Messages, and Google Gemini. Use HTTPS for remote providers. A local loopback server can use HTTP.
+Open **Settings** and go to **Model Providers**. Choose **Sign in with ChatGPT** to connect an account, grant access to plan usage in your browser, and load the models available to that account. Or select **Add provider** and enter the provider's name, API base URL, protocol, and API key if required. Foina supports OpenAI Chat Completions, OpenAI Responses, Anthropic Messages, and Google Gemini. Use HTTPS for remote providers. A local loopback server can use HTTP.
 
-Add the model IDs you want to use, or select **Fetch model list** when the server supports discovery. Select a model and choose **Check connection** to make a short test request. Then open a Session, check the model below the input, send a message, and ask a follow-up that refers to the reply. The connection check can use provider or subscription quota.
+Add the model IDs you want to use, or select **Fetch model list** when the server supports discovery. On a provider or signed-in account, expand **Connection check** and choose **Check connection** to make a short test request. The check can use provider or subscription quota. Open a chat and select a model beside the send button to start chatting.
 
 ### Local data
 

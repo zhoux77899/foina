@@ -88,6 +88,16 @@ function isApiKey(value: unknown): value is string {
   return typeof value === 'string' && value.length > 0 && value.length <= 8_192 && /^[\x21-\x7e]+$/.test(value)
 }
 
+function suppliedKey(input: CustomProviderInput, provider: Provider): string | undefined {
+  const key = input.apiKey?.trim()
+  if (provider.auth !== 'api-key' || !key) return undefined
+  if (!isApiKey(key) || provider.label.includes(key) || provider.baseUrl.includes(key)
+    || provider.models.some(({ id, label }) => id.includes(key) || label.includes(key))) {
+    throw new ModelError('invalid-configuration')
+  }
+  return key
+}
+
 async function readDocument(path: string): Promise<unknown> {
   try {
     const stat = await lstat(path)
@@ -242,11 +252,9 @@ export function createModelService(directory: string, {
       const existing = input.id === undefined ? undefined : providers.find(({ id }) => input.id === id)
       if (input.id !== undefined ? !existing : providers.length >= maxProviders) throw new ModelError('invalid-configuration')
       const next = newProvider(input, existing)
-      const apiKey = input.apiKey?.trim()
+      const apiKey = suppliedKey(input, next)
       let createdCredential: string | undefined
-      if (next.auth === 'api-key' && apiKey) {
-        if (!isApiKey(apiKey) || next.label.includes(apiKey) || next.baseUrl.includes(apiKey)
-          || next.models.some(({ id, label }) => id.includes(apiKey) || label.includes(apiKey))) throw new ModelError('invalid-configuration')
+      if (apiKey) {
         createdCredential = randomUUID()
         await writeDocument(credentialPath(createdCredential), {
           version: 1, connectionId: next.id, baseUrl: next.baseUrl, protocol: next.protocol, apiKey,
@@ -288,6 +296,21 @@ export function createModelService(directory: string, {
     })
   }
 
+  async function discoverDraft(input: CustomProviderInput): Promise<ModelOption[]> {
+    const { provider, apiKey } = await orderedStorage(async () => {
+      const existing = input.id === undefined ? undefined : (await loadProviders()).find(({ id }) => id === input.id)
+      if (input.id !== undefined && !existing) throw new ModelError('invalid-configuration')
+      const provider = newProvider(input, existing)
+      if (provider.auth === 'none') return { provider }
+
+      const key = suppliedKey(input, provider) ?? (existing && existing.baseUrl === provider.baseUrl
+        && existing.protocol === provider.protocol ? await loadKey(existing) : undefined)
+      if (!key) throw new ModelError('missing-credentials')
+      return { provider, apiKey: key }
+    })
+    return discoverCustomModels(provider, apiKey)
+  }
+
   async function refreshChatGptModels(connectionId: string, signal?: AbortSignal): Promise<ModelOption[]> {
     const models = (await auth.listModels(connectionId, signal))
       .map(({ id, name }) => ({ id, label: name })).filter(isOption).slice(0, maxModels)
@@ -306,10 +329,13 @@ export function createModelService(directory: string, {
       ])),
       auth.listAccounts(),
     ])
-    const chatgpt = await Promise.all(accounts.map(async ({ id, name, state }) => {
+    const chatgpt = await Promise.all(accounts.map(async ({ id, name, email, accountId, state }) => {
       const connected = state === 'connected'
       const models = connected ? chatGptModels.get(id) ?? await refreshChatGptModels(id).catch(() => []) : []
-      return { kind: 'chatgpt', id, label: name, credential: connected ? 'configured' : 'missing', models } as const
+      return {
+        kind: 'chatgpt', id, label: name, ...(email ? { email } : {}), ...(accountId ? { accountId } : {}),
+        credential: connected ? 'configured' : 'missing', models,
+      } as const
     }))
     const connections = [...custom, ...chatgpt]
     const lastRef = isRecord(recent) && recent.version === 1 && isRef(recent.model) ? recent.model : null
@@ -364,6 +390,7 @@ export function createModelService(directory: string, {
               : await refreshChatGptModels(command.connectionId, AbortSignal.timeout(liveCheckTimeout))
             return { status: 'models', models }
           }
+          case 'discover-provider-draft': return { status: 'models', models: await discoverDraft(command.provider) }
           case 'check-connection': {
             const signal = AbortSignal.timeout(liveCheckTimeout)
             const model = await resolve(command.model, signal)

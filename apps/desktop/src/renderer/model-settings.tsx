@@ -1,13 +1,19 @@
-import { useEffect, useEffectEvent, useId, useRef, useState, type FormEvent } from "react";
+import { useEffect, useEffectEvent, useId, useRef, useState, type FormEvent, type ReactNode } from "react";
+import { CloudDownloadIcon, ServerStack01Icon } from "@hugeicons/core-free-icons";
+import { HugeiconsIcon } from "@hugeicons/react";
 import type {
-  CustomConnection, CustomProviderInput, ModelCommand, ModelConfiguration, ModelFailure, ModelOption, ModelProtocol, ModelRef,
+  ChatGptConnection, CustomConnection, CustomProviderInput, ModelCommand, ModelConfiguration, ModelFailure, ModelOption, ModelProtocol,
 } from "../../../../packages/runtime/src/conversation";
 import type { DesktopModelResult } from "../shared/desktop";
+import { accountLabel } from "./account-label";
 import { AiBrandIcon } from "./ai-icons";
-import { Button } from "./board-ui/buttons";
+import { Button, IconButton } from "./board-ui/buttons";
 import { Select, SelectItem } from "./board-ui/select";
+import { Tooltip } from "./board-ui/tooltip";
+import { AddGlyph, DismissGlyph, DownGlyph } from "./icons";
 import type { Messages } from "./messages";
-import { ModelPicker, modelKey } from "./model-picker";
+import { ModelPicker } from "./model-picker";
+import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "./shadcn-ui/collapsible";
 
 const defaultProtocol: ModelProtocol = "openai-completions";
 const protocols: ModelProtocol[] = ["openai-completions", "openai-responses", "anthropic-messages", "google-generative-ai"];
@@ -27,95 +33,95 @@ function failureOf(result: DesktopModelResult): ModelFailure {
   return result.status === "failed" ? result.reason : "provider-unavailable";
 }
 
-function ProviderEditor({ connection, configuration, messages, onConfiguration, close }: {
+function DiscoverGlyph({ className }: { className?: string }) {
+  return <HugeiconsIcon icon={CloudDownloadIcon} className={className ?? "glyph"} size={16} strokeWidth={1.65} aria-hidden />;
+}
+
+function ProviderGlyph() {
+  return <HugeiconsIcon icon={ServerStack01Icon} className="glyph" strokeWidth={1.65} aria-hidden />;
+}
+
+function matchesEndpoint(configured: string, input: string) {
+  try {
+    return new URL(input.trim()).href.replace(/\/+$/, "") === configured;
+  } catch {
+    return false;
+  }
+}
+
+type ModelField = { key: number; id: string; source?: ModelOption };
+
+function ProviderEditor({ connection, messages, onConfiguration, close }: {
   connection?: CustomConnection;
-  configuration: ModelConfiguration;
   messages: Messages;
   onConfiguration: (configuration: ModelConfiguration) => void;
   close: () => void;
 }) {
   const idPrefix = useId();
-  const [providerId, setProviderId] = useState(connection?.id);
   const [label, setLabel] = useState(connection?.label ?? "");
   const [baseUrl, setBaseUrl] = useState(connection?.baseUrl ?? "");
   const [protocol, setProtocol] = useState(connection?.protocol ?? defaultProtocol);
-  const [auth, setAuth] = useState<CustomProviderInput["auth"]>(connection?.auth ?? "api-key");
   const [apiKey, setApiKey] = useState("");
-  const [models, setModels] = useState(connection?.models ?? []);
-  const [modelId, setModelId] = useState("");
+  const [savedKeyRemoved, setSavedKeyRemoved] = useState(false);
+  const [fields, setFields] = useState<ModelField[]>(() => (connection?.models ?? []).map((source, key) => ({ id: source.id, source, key })));
+  const nextFieldKey = useRef(fields.length);
   const [catalog, setCatalog] = useState<ModelOption[] | null>(null);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<ModelFailure | null>(null);
-  const saved = configuration.connections.find((item): item is CustomConnection => item.kind === "custom" && item.id === providerId);
-  const matchingEndpoint = saved?.baseUrl === baseUrl.trim() && saved.protocol === protocol;
-  const savedKey = matchingEndpoint && saved.credential === "configured";
+  const [pending, setPending] = useState<"save" | "discover" | null>(null);
+  const [error, setError] = useState<ModelFailure | "draft-discovery-unavailable" | null>(null);
+  const usedKeyAuthentication = connection?.auth === "api-key";
+  const hasSavedKey = connection?.credential === "configured";
+  const savedKey = hasSavedKey && !savedKeyRemoved;
+  const reusableKey = savedKey && connection.protocol === protocol && matchesEndpoint(connection.baseUrl, baseUrl);
+  const enteredKey = apiKey.trim();
+  const needsKeyDecision = savedKey && !reusableKey && !enteredKey;
+  const models = fields.flatMap(({ id, source }) => {
+    const modelId = id.trim();
+    return modelId ? [{ id: modelId, label: source?.id === modelId ? source.label : modelId }] : [];
+  });
   const remainingModels = catalog?.filter((item) => !models.some((model) => model.id === item.id)) ?? [];
-  const canSave = Boolean(label.trim() && baseUrl.trim());
-  const manualModelId = modelId.trim();
-  const canAdd = Boolean(manualModelId) && !models.some((model) => model.id === manualModelId);
-  const canDiscoverSaved = matchingEndpoint && saved.label === label.trim() && saved.auth === auth && !apiKey && !canAdd
-    && models.length === saved.models.length && models.every((model, index) => model.id === saved.models[index].id
-      && model.label === saved.models[index].label);
+  const duplicateModel = new Set(models.map(({ id }) => id)).size !== models.length;
+  const busy = pending !== null;
+  const canSubmit = Boolean(label.trim() && baseUrl.trim()) && !busy && !needsKeyDecision && !duplicateModel;
 
-  function addModel(model: ModelOption) {
-    setModels((previous) => previous.some(({ id }) => id === model.id) ? previous : [...previous, model]);
-    setModelId("");
+  function addModel(source?: ModelOption) {
+    const field = { id: source?.id ?? "", source, key: nextFieldKey.current++ };
+    setFields((previous) => [...previous, field]);
   }
 
-  async function fetchCatalog(connectionId: string) {
-    setCatalog(null);
-    const result = await command({ action: "discover-models", connectionId });
-    if (result.status === "models") setCatalog(result.models);
-    else setError(failureOf(result));
-  }
-
-  async function save(discover: boolean) {
-    if (!canSave || busy) return;
-    setBusy(true);
+  async function submit(action: "save" | "discover") {
+    if (!canSubmit) return;
+    const provider: CustomProviderInput = {
+      id: connection?.id,
+      label: label.trim(),
+      baseUrl: baseUrl.trim(),
+      protocol,
+      auth: enteredKey || (usedKeyAuthentication && !savedKeyRemoved) ? "api-key" : "none",
+      models,
+      ...(enteredKey ? { apiKey: enteredKey } : {}),
+    };
+    setPending(action);
     setError(null);
     try {
-      if (discover && canDiscoverSaved) {
-        await fetchCatalog(saved.id);
+      if (action === "discover") {
+        setCatalog(null);
+        const result = await command({ action: "discover-provider-draft", provider });
+        if (result.status === "models") setCatalog(result.models);
+        else setError(result.status === "draft-discovery-unavailable" ? result.status : failureOf(result));
         return;
       }
-      const priorIds = new Set(configuration.connections.map(({ id }) => id));
-      const input = { id: providerId, label: label.trim(), baseUrl: baseUrl.trim(), protocol, auth, models: [
-        ...models,
-        ...(canAdd ? [{ id: manualModelId, label: manualModelId }] : []),
-      ] };
-      const result = await command({
-        action: "save-provider", provider: { ...input, ...(auth === "api-key" && apiKey ? { apiKey } : {}) },
-      });
-      if (result.status !== "configuration") {
-        setError(failureOf(result));
-        return;
-      }
-      setApiKey("");
-      onConfiguration(result.configuration);
-      if (!discover) {
+      const result = await command({ action: "save-provider", provider });
+      if (result.status === "configuration") {
+        onConfiguration(result.configuration);
         close();
-        return;
-      }
-
-      const current = result.configuration.connections.find((item): item is CustomConnection => item.kind === "custom"
-        && (providerId ? item.id === providerId : !priorIds.has(item.id) && item.label === input.label && item.protocol === protocol));
-      if (!current) {
-        setError("invalid-configuration");
-        return;
-      }
-      setProviderId(current.id);
-      setBaseUrl(current.baseUrl);
-      setModels(current.models);
-      setModelId("");
-      await fetchCatalog(current.id);
+      } else setError(failureOf(result));
     } finally {
-      setBusy(false);
+      setPending(null);
     }
   }
 
   function saveForm(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    void save(false);
+    void submit("save");
   }
 
   return (
@@ -148,49 +154,61 @@ function ProviderEditor({ connection, configuration, messages, onConfiguration, 
             </SelectItem>)}
           </Select>
         </div>
-        <div className="model-settings-field">
-          <span id={`${idPrefix}-auth`}>{messages.authentication}</span>
-          <Select aria-labelledby={`${idPrefix}-auth`} triggerTestId="provider-auth" value={auth} pending={false} isDisabled={busy} onChange={(value) => {
-            if (value === "api-key" || value === "none") setAuth(value);
-            if (value === "none") setApiKey("");
-          }}>
-            <SelectItem id="api-key">{messages.apiKey}</SelectItem>
-            <SelectItem id="none">{messages.noKey}</SelectItem>
-          </Select>
-        </div>
-        {auth === "api-key" && <label className="model-settings-field">
+        <label className="model-settings-field">
           <span>{savedKey ? messages.replaceApiKey : messages.apiKey}</span>
-          <input disabled={busy} type="password" autoComplete="new-password" value={apiKey} onChange={(event) => setApiKey(event.target.value)} />
-        </label>}
+          <input disabled={busy} type="password" autoComplete="new-password" value={apiKey}
+            aria-describedby={usedKeyAuthentication && !enteredKey ? `${idPrefix}-saved-key` : undefined}
+            onChange={(event) => { setApiKey(event.target.value); setCatalog(null); }} />
+        </label>
+        {usedKeyAuthentication && (
+          <div className="model-settings-credential">
+            <p id={`${idPrefix}-saved-key`} className={needsKeyDecision ? modelSettingsErrors : "model-settings-muted"}>
+              {hasSavedKey && savedKeyRemoved ? messages.savedKeyRemovalPending
+                : savedKeyRemoved ? messages.noKey : needsKeyDecision ? messages.changedEndpointKey
+                  : hasSavedKey ? messages.keyConfigured : messages.keyMissing}
+            </p>
+            <Button className="model-settings-button" disabled={busy} onClick={() => {
+              setSavedKeyRemoved(!savedKeyRemoved);
+              setApiKey("");
+              setCatalog(null);
+            }}>{hasSavedKey
+                ? (savedKeyRemoved ? messages.keepSavedKey : messages.removeSavedKey)
+                : (savedKeyRemoved ? messages.useApiKey : messages.useWithoutApiKey)}</Button>
+          </div>
+        )}
       </div>
 
       <div className="model-settings-selection" role="group" aria-labelledby={`${idPrefix}-models`}>
-        <span id={`${idPrefix}-models`}>{messages.models}</span>
-        {models.length > 0 && <ul className="model-settings-list">
-          {models.map((model) => <li className="model-settings-row" key={model.id}>
-            <span className="model-settings-identity">{model.label}</span>
-            <Button className="model-settings-button" disabled={busy} onClick={() => setModels((previous) => previous.filter(({ id }) => id !== model.id))}>
-              {messages.removeModel(model.label)}
-            </Button>
-          </li>)}
-        </ul>}
-        <div className="model-settings-actions">
-          <label className="model-settings-field">
-            <span>{messages.modelId}</span>
-            <input disabled={busy} spellCheck={false} value={modelId} onChange={(event) => setModelId(event.target.value)} onKeyDown={(event) => {
-              if (event.key === "Enter") {
-                event.preventDefault();
-                if (canAdd) addModel({ id: manualModelId, label: manualModelId });
-              }
-            }} />
-          </label>
-          <Button className="model-settings-button" disabled={!canAdd || busy} onClick={() => addModel({ id: manualModelId, label: manualModelId })}>
-            {messages.addModel}
-          </Button>
-          <Button className="model-settings-button" data-testid="discover-provider-models" disabled={!canSave || busy} onClick={() => void save(true)}>
-            {canDiscoverSaved ? messages.discoverModels : messages.saveAndDiscoverModels}
-          </Button>
+        <div className="model-settings-header">
+          <span id={`${idPrefix}-models`}>{messages.models}</span>
+          <div className="model-settings-actions">
+            <IconButton className="model-settings-button model-settings-icon" icon={DiscoverGlyph} label={messages.discoverModels}
+              data-testid="discover-provider-models" disabled={!canSubmit}
+              onClick={(event) => { if (event.currentTarget.form?.reportValidity()) void submit("discover"); }} />
+            <IconButton className="model-settings-button model-settings-icon" icon={AddGlyph} label={messages.addModel}
+              data-testid="add-provider-model-id" disabled={busy} onClick={() => addModel()} />
+          </div>
         </div>
+        {fields.length > 0 && (
+          <ul className="model-settings-models">
+            {fields.map((field) => (
+              <li className="model-settings-model-field" key={field.key}>
+                <label className="model-settings-field">
+                  <span className="sr-only">{messages.modelId}</span>
+                  <input autoFocus={!field.id} disabled={busy} spellCheck={false} placeholder={messages.modelId} maxLength={256}
+                    value={field.id} onChange={(event) => {
+                      const id = event.target.value;
+                      setFields((previous) => previous.map((model) => model.key === field.key ? { ...model, id } : model));
+                    }} onKeyDown={(event) => { if (event.key === "Enter") event.preventDefault(); }} />
+                </label>
+                <IconButton className="model-settings-button model-settings-icon" icon={DismissGlyph}
+                  label={field.id ? messages.removeModel(field.id) : messages.removeEmptyModel} disabled={busy}
+                  onClick={() => setFields((previous) => previous.filter(({ key }) => key !== field.key))} />
+              </li>
+            ))}
+          </ul>
+        )}
+        {duplicateModel && <p className={modelSettingsErrors} role="alert">{messages.duplicateModelId}</p>}
         {catalog !== null && (remainingModels.length > 0 ? <div className="model-settings-field">
           <span id={`${idPrefix}-catalog`}>{messages.discoveredModels}</span>
           <Select aria-labelledby={`${idPrefix}-catalog`} triggerTestId="provider-discovered-models" placeholder={messages.addModel} value={null} pending={false} isDisabled={busy} onChange={(value) => {
@@ -200,14 +218,127 @@ function ProviderEditor({ connection, configuration, messages, onConfiguration, 
             {remainingModels.map((model) => <SelectItem key={model.id} id={model.id}>{model.label}</SelectItem>)}
           </Select>
         </div> : <p className="model-settings-muted" role="status">{messages.catalogEmpty}</p>)}
+        {pending === "discover" && <p className="model-settings-muted" role="status">{messages.discoveringModels}</p>}
       </div>
 
-      {error && <p className={modelSettingsErrors} role="alert">{messages.modelFailures[error]}</p>}
-      <div className="model-settings-actions">
-        <Button className="model-settings-button" data-variant="primary" type="submit" disabled={!canSave || busy}>{messages.saveProvider}</Button>
+      {error && <p className={modelSettingsErrors} role="alert">
+        {error === "draft-discovery-unavailable" ? messages.draftDiscoveryUnavailable : messages.modelFailures[error]}
+      </p>}
+      <div className="model-settings-actions model-settings-footer">
         <Button className="model-settings-button" disabled={busy} onClick={close}>{messages.cancel}</Button>
+        <Button className="model-settings-button" data-variant="primary" type="submit" disabled={!canSubmit}>
+          {messages.saveProvider}
+        </Button>
       </div>
     </form>
+  );
+}
+
+function ConnectionCheckDisclosure({ label, children }: { label: string; children: ReactNode }) {
+  return (
+    <Collapsible className="model-settings-check-disclosure">
+      <CollapsibleTrigger data-testid="connection-check-toggle"
+        render={<Button className="model-settings-button model-settings-check-toggle" />}>
+        <span>{label}</span>
+        <DownGlyph />
+      </CollapsibleTrigger>
+      <CollapsibleContent keepMounted className="model-settings-check-panel" data-testid="connection-check-panel">
+        {children}
+      </CollapsibleContent>
+    </Collapsible>
+  );
+}
+
+function ConnectionCheck({ connection, configuration, messages, disabled = false }: {
+  connection: CustomConnection | ChatGptConnection;
+  configuration: ModelConfiguration;
+  messages: Messages;
+  disabled?: boolean;
+}) {
+  const { id: connectionId, models } = connection;
+  const [modelId, setModelId] = useState<string>();
+  const [check, setCheck] = useState<{ modelId: string; status: "pending" | "success" | ModelFailure }>();
+  const recentModelId = configuration.recentModel?.connectionId === connectionId ? configuration.recentModel.modelId : undefined;
+  const selected = models.find(({ id }) => id === modelId) ?? models.find(({ id }) => id === recentModelId) ?? models[0];
+  const active = check?.modelId === selected?.id ? check?.status : undefined;
+  const pending = check?.status === "pending";
+
+  async function checkConnection() {
+    if (!selected || pending) return;
+    setCheck({ modelId: selected.id, status: "pending" });
+    const result = await command({ action: "check-connection", model: { connectionId, modelId: selected.id } });
+    setCheck({ modelId: selected.id, status: result.status === "success" ? "success" : failureOf(result) });
+  }
+
+  return (
+    <>
+      <div className="model-settings-actions model-settings-check">
+        {models.length > 1 && selected && (
+          <ModelPicker configuration={configuration} connections={[connectionId]} selected={{ connectionId, modelId: selected.id }}
+            messages={messages} onChange={(model) => { setModelId(model.modelId); setCheck(undefined); }}
+            triggerTestId="check-model-picker" pending={pending} />
+        )}
+        <Tooltip trigger={(
+          <Button className="model-settings-button" data-testid="check-model-connection" disabled={disabled || pending || !selected}
+            onClick={() => void checkConnection()}>
+            {pending ? messages.testingConnection : messages.testConnection}
+          </Button>
+        )}>{messages.testUsesQuota}</Tooltip>
+      </div>
+      {active && active !== "pending" && (active === "success"
+        ? <p className="model-settings-muted" role="status">{messages.testSucceeded}</p>
+        : <p className={modelSettingsErrors} role="alert">{messages.modelFailures[active]}</p>)}
+    </>
+  );
+}
+
+function SubscriptionAccountRow({ account, configuration, messages, disabled, reload, onToggleSignIn }: {
+  account: ChatGptConnection;
+  configuration: ModelConfiguration;
+  messages: Messages;
+  disabled: boolean;
+  reload: () => void;
+  onToggleSignIn: () => void;
+}) {
+  const [refresh, setRefresh] = useState<"pending" | ModelFailure | null>(null);
+  const signedIn = account.credential === "configured";
+  const refreshing = refresh === "pending";
+
+  async function refreshCatalog() {
+    if (refreshing || disabled) return;
+    setRefresh("pending");
+    const result = await command({ action: "discover-models", connectionId: account.id });
+    if (result.status === "models") {
+      setRefresh(null);
+      reload();
+    } else setRefresh(failureOf(result));
+  }
+
+  return (
+    <li className="model-settings-row" data-testid="subscription-account-row">
+      <div className="model-settings-row-heading">
+        <span className="model-settings-identity">{accountLabel(account, configuration.connections)}</span>
+        <Button className="model-settings-button" disabled={disabled || refreshing} onClick={onToggleSignIn}>
+          {signedIn ? messages.signOut : messages.signInAgain}
+        </Button>
+      </div>
+      {signedIn && (
+        <ConnectionCheckDisclosure label={messages.connectionCheck}>
+          {account.models.length > 0
+            ? <ConnectionCheck connection={account} configuration={configuration} messages={messages} disabled={disabled} />
+            : <>
+              <div className="model-settings-actions model-settings-check">
+                <p className="model-settings-muted" role="status">{messages.noConnectedModels}</p>
+                <Button className="model-settings-button" data-testid="refresh-account-models" disabled={disabled || refreshing}
+                  onClick={() => void refreshCatalog()}>{refreshing ? messages.discoveringModels : messages.retry}</Button>
+              </div>
+              {refresh && refresh !== "pending" && (
+                <p className={modelSettingsErrors} role="alert">{messages.modelFailures[refresh]}</p>
+              )}
+            </>}
+        </ConnectionCheckDisclosure>
+      )}
+    </li>
   );
 }
 
@@ -227,15 +358,9 @@ export function ModelSettings({ configuration, loadError, onConfiguration, reloa
   const [confirmRemoval, setConfirmRemoval] = useState<string | null>(null);
   const [removing, setRemoving] = useState(false);
   const [providerError, setProviderError] = useState<ModelFailure | null>(null);
-  const [chosenModel, setChosenModel] = useState<ModelRef | null>(null);
-  const [check, setCheck] = useState<{ key: string; status: "pending" | "success" | ModelFailure } | null>(null);
 
-  const selected = chosenModel ?? configuration?.recentModel ?? null;
-  const selectedExists = selected !== null && Boolean(configuration?.connections.some((item) => item.id === selected.connectionId
-    && item.models.some(({ id }) => id === selected.modelId)));
   const providers = configuration?.connections.filter((item): item is CustomConnection => item.kind === "custom") ?? [];
   const accounts = configuration?.connections.filter((item) => item.kind === "chatgpt") ?? [];
-  const editedProvider = providers.find(({ id }) => id === editor);
 
   function completeSignIn(id: string, result: DesktopModelResult) {
     if (activeAttempt.current !== id || result.status === "pending") return;
@@ -315,24 +440,14 @@ export function ModelSettings({ configuration, loadError, onConfiguration, reloa
       if (result.status === "configuration") {
         onConfiguration(result.configuration);
         setConfirmRemoval(null);
-        if (chosenModel?.connectionId === connectionId) setChosenModel(null);
       } else setProviderError(failureOf(result));
     } finally {
       setRemoving(false);
     }
   }
 
-  async function checkConnection() {
-    if (!selected) return;
-    const key = modelKey(selected)!;
-    setCheck({ key, status: "pending" });
-    const result = await command({ action: "check-connection", model: selected });
-    setCheck({ key, status: result.status === "success" ? "success" : failureOf(result) });
-  }
-
   return (
-    <section className="model-settings" aria-labelledby={`${ids}-title`} data-testid="model-settings">
-      <h2 id={`${ids}-title`}>{messages.models}</h2>
+    <div className="model-settings" data-testid="model-settings">
       {loadError && <div className="model-settings-actions">
         <p className={modelSettingsErrors} role="alert">{messages.settingsUnavailable}</p>
         <Button className="model-settings-button" onClick={reload}>{messages.retry}</Button>
@@ -341,18 +456,15 @@ export function ModelSettings({ configuration, loadError, onConfiguration, reloa
       {configuration && <>
         <section className="model-settings-section" aria-labelledby={`${ids}-accounts`}>
           <div className="model-settings-header">
-            <h3 id={`${ids}-accounts`}>{messages.chatGptAccounts}</h3>
+            <h2 className="model-settings-name" id={`${ids}-accounts`}><AiBrandIcon brand="chatgpt" />{messages.chatGptAccounts}</h2>
             <Button className="model-settings-button" data-testid="chatgpt-sign-in" disabled={accountBusy || attempt !== null} onClick={() => void startSignIn()}>
-              <AiBrandIcon brand="chatgpt" />{messages.signIn}
+              {messages.signIn}
             </Button>
           </div>
-          {accounts.length > 0 && <ul className="model-settings-list">
-            {accounts.map((item) => <li className="model-settings-row" key={item.id}>
-              <span className="model-settings-identity"><AiBrandIcon brand="chatgpt" />{item.label}</span>
-              <Button className="model-settings-button" disabled={accountBusy || attempt !== null} onClick={() => void (item.credential === "configured" ? signOut(item.id) : startSignIn(item.id))}>
-                {item.credential === "configured" ? messages.signOut : messages.signInAgain}
-              </Button>
-            </li>)}
+          {accounts.length > 0 && <ul className="model-provider-card model-settings-subscription-list" data-testid="model-provider-card">
+            {accounts.map((account) => <SubscriptionAccountRow key={account.id} account={account} configuration={configuration}
+              messages={messages} disabled={accountBusy || attempt !== null} reload={reload}
+              onToggleSignIn={() => void (account.credential === "configured" ? signOut(account.id) : startSignIn(account.id))} />)}
           </ul>}
           {attempt && <div className="model-settings-actions">
             <p className="model-settings-muted" role="status">{messages.waitingForSignIn}</p>
@@ -365,52 +477,55 @@ export function ModelSettings({ configuration, loadError, onConfiguration, reloa
 
         <section className="model-settings-section" aria-labelledby={`${ids}-providers`}>
           <div className="model-settings-header">
-            <h3 id={`${ids}-providers`}>{messages.customProviders}</h3>
+            <h2 id={`${ids}-providers`}>{messages.customProviders}</h2>
             <Button className="model-settings-button" data-testid="add-model-provider" disabled={editor !== null || removing || confirmRemoval !== null} onClick={() => setEditor("new")}>
               {messages.addProvider}
             </Button>
           </div>
-          {providers.length > 0 && <ul className="model-settings-list">
-            {providers.map((item) => <li className="model-settings-row" key={item.id}>
-              <div className="model-settings-identity">
-                <strong>{item.label}</strong>
-                <div className="model-settings-provider-meta model-settings-muted">
-                  <span>{messages.protocols[item.protocol]}</span>
-                  <span>{item.credential === "configured" ? messages.keyConfigured
-                    : item.credential === "missing" ? messages.keyMissing : messages.noKey}</span>
+          {(providers.length > 0 || editor === "new") && <ul className="model-settings-list model-settings-provider-list">
+            {providers.map((item) => <li className="model-provider-card" key={item.id} data-testid="custom-provider-row">
+              <div className="model-settings-row-heading">
+                <div className="model-settings-identity">
+                  <h3 className="model-settings-name"><ProviderGlyph /><span>{item.label}</span></h3>
+                  <div className="model-settings-provider-meta model-settings-muted">
+                    <span>{messages.protocols[item.protocol]}</span>
+                    <span>{item.credential === "configured" ? messages.keyConfigured
+                      : item.credential === "missing" ? messages.keyMissing : messages.noKey}</span>
+                  </div>
+                </div>
+                <div className="model-settings-actions">
+                  <Button className="model-settings-button" disabled={editor !== null || removing || confirmRemoval !== null} onClick={() => setEditor(item.id)}>
+                    {messages.editProvider}
+                  </Button>
+                  <Button className="model-settings-button" data-variant={confirmRemoval === item.id ? "danger" : undefined}
+                    disabled={editor !== null || removing || (confirmRemoval !== null && confirmRemoval !== item.id)}
+                    onClick={() => {
+                      if (confirmRemoval === item.id) void removeProvider(item.id);
+                      else {
+                        setProviderError(null);
+                        setConfirmRemoval(item.id);
+                      }
+                    }}>
+                    {confirmRemoval === item.id ? messages.confirmRemove : messages.removeProvider}
+                  </Button>
+                  {confirmRemoval === item.id && <Button className="model-settings-button" disabled={removing} onClick={() => setConfirmRemoval(null)}>{messages.cancel}</Button>}
                 </div>
               </div>
-              <div className="model-settings-actions">
-                <Button className="model-settings-button" disabled={editor !== null || removing || confirmRemoval !== null} onClick={() => setEditor(item.id)}>
-                  {messages.editProvider}
-                </Button>
-                <Button className="model-settings-button" data-variant={confirmRemoval === item.id ? "danger" : undefined}
-                  disabled={editor !== null || removing || (confirmRemoval !== null && confirmRemoval !== item.id)}
-                  onClick={() => { if (confirmRemoval === item.id) void removeProvider(item.id); else setConfirmRemoval(item.id); }}>
-                  {confirmRemoval === item.id ? messages.confirmRemove : messages.removeProvider}
-                </Button>
-                {confirmRemoval === item.id && <Button className="model-settings-button" disabled={removing} onClick={() => setConfirmRemoval(null)}>{messages.cancel}</Button>}
-              </div>
+              {item.credential !== "missing" && item.models.length > 0 && editor !== item.id && (
+                <ConnectionCheckDisclosure label={messages.connectionCheck}>
+                  <ConnectionCheck connection={item} configuration={configuration} messages={messages} disabled={confirmRemoval === item.id} />
+                </ConnectionCheckDisclosure>
+              )}
+              {editor === item.id && <ProviderEditor connection={item} messages={messages}
+                onConfiguration={onConfiguration} close={() => setEditor(null)} />}
+              {confirmRemoval === item.id && providerError && <p className={modelSettingsErrors} role="alert">{messages.modelFailures[providerError]}</p>}
             </li>)}
+            {editor === "new" && <li className="model-provider-card">
+              <ProviderEditor messages={messages} onConfiguration={onConfiguration} close={() => setEditor(null)} />
+            </li>}
           </ul>}
-          {editor !== null && <ProviderEditor key={editor} connection={editedProvider} configuration={configuration} messages={messages} onConfiguration={onConfiguration} close={() => setEditor(null)} />}
-          {providerError && <p className={modelSettingsErrors} role="alert">{messages.modelFailures[providerError]}</p>}
-        </section>
-
-        <section className="model-settings-section" aria-labelledby={`${ids}-connection`}>
-          <h3 id={`${ids}-connection`}>{messages.modelConnection}</h3>
-          <div className="model-settings-actions">
-            <ModelPicker configuration={configuration} selected={selected} messages={messages} onChange={setChosenModel} triggerTestId="check-model-picker" />
-            <Button className="model-settings-button" data-testid="check-model-connection" disabled={!selectedExists || check?.status === "pending"} onClick={() => void checkConnection()}>
-              {check?.status === "pending" ? messages.testingConnection : messages.testConnection}
-            </Button>
-          </div>
-          <p className="model-settings-muted">{messages.testUsesQuota}</p>
-          {check?.key === modelKey(selected) && check.status !== "pending" && (check.status === "success"
-            ? <p className="model-settings-muted" role="status">{messages.testSucceeded}</p>
-            : <p className={modelSettingsErrors} role="alert">{messages.modelFailures[check.status]}</p>)}
         </section>
       </>}
-    </section>
+    </div>
   );
 }
