@@ -7,9 +7,12 @@ import {
   dialog,
   ipcMain,
   nativeTheme,
+  shell,
   type IpcMainInvokeEvent,
 } from 'electron'
 import { createRuntimeClient, type Session } from '../../../../packages/runtime/src/client'
+import type { ModelCommand, ModelRef } from '../../../../packages/runtime/src/conversation'
+import { parseModelCommand, RuntimeError } from '../../../../packages/runtime/src/protocol'
 import {
   desktopChannel,
   desktopTitleBarHeight,
@@ -18,8 +21,11 @@ import {
   resolveSystemLanguage,
   type SessionSummary,
   type WorkspaceOpenResult,
+  type DesktopBridge,
+  type DesktopConversationEvent,
 } from '../shared/desktop'
 import { createWorkspaceController } from './workspaces'
+import { writeConversationExport } from './session-export'
 
 const isWindows = process.platform === 'win32'
 const isMac = process.platform === 'darwin'
@@ -52,6 +58,7 @@ function rendererURL(): string {
 async function start(): Promise<void> {
   let mainWindow: BrowserWindow | undefined
   let pickerOpen = false
+  const observations = new Map<string, AbortController>()
 
   app.on('window-all-closed', () => {
     if (!isMac) app.quit()
@@ -159,6 +166,106 @@ async function start(): Promise<void> {
     requireAppWindow(event)
     clipboard.writeText(session.id)
   })
+  ipcMain.handle(desktopChannel.submitPrompt, async (
+    event, input: Parameters<DesktopBridge['submitPrompt']>[0],
+  ) => {
+    requireAppWindow(event)
+    const { workspaceId, sessionId, ...prompt } = input
+    const workspacePath = requireWorkspacePath(workspaceId)
+    if (sessionId !== undefined) {
+      await requireSession(workspaceId, sessionId)
+      return runtime.submitPrompt({ ...prompt, sessionId })
+    }
+    return runtime.submitPrompt({ ...prompt, workspacePath })
+  })
+  ipcMain.handle(desktopChannel.startObservation, async (
+    event, workspaceId: unknown, sessionId: unknown, observationId: unknown,
+  ) => {
+    const window = requireAppWindow(event)
+    if (typeof observationId !== 'string' || !/^[a-f0-9-]{36}$/.test(observationId)
+      || observations.has(observationId)) throw new Error('INVALID_OBSERVATION')
+
+    const controller = new AbortController()
+    observations.set(observationId, controller)
+    const send = (payload: DesktopConversationEvent) => {
+      if (!controller.signal.aborted && !window.isDestroyed()) {
+        window.webContents.send(desktopChannel.conversation, payload)
+      }
+    }
+    void (async () => {
+      try {
+        const session = await requireSession(workspaceId, sessionId)
+        if (controller.signal.aborted) return
+        for await (const update of runtime.observeConversation(session.id, controller.signal)) {
+          send({ observationId, update })
+        }
+        send({ observationId, error: 'unavailable' })
+      } catch (error) {
+        const code = error instanceof Error && error.message.includes('legacy-runtime-active')
+          ? 'legacy-runtime-active' : 'unavailable'
+        send({ observationId, error: code })
+      } finally {
+        observations.delete(observationId)
+      }
+    })()
+  })
+  ipcMain.handle(desktopChannel.stopObservation, (event, observationId: unknown) => {
+    requireAppWindow(event)
+    if (typeof observationId === 'string') observations.get(observationId)?.abort()
+  })
+  ipcMain.handle(desktopChannel.cancelRun, async (event, workspaceId: unknown, sessionId: unknown, runId: unknown) => {
+    requireAppWindow(event)
+    const session = await requireSession(workspaceId, sessionId)
+    if (typeof runId !== 'string') throw new Error('INVALID_RUN_ID')
+    await runtime.cancelRun(session.id, runId)
+  })
+  ipcMain.handle(desktopChannel.setSessionModel, async (
+    event, workspaceId: unknown, sessionId: unknown, model: ModelRef,
+  ) => {
+    requireAppWindow(event)
+    const session = await requireSession(workspaceId, sessionId)
+    await runtime.setSessionModel(session.id, model)
+  })
+  ipcMain.handle(desktopChannel.modelCommand, async (event, input: ModelCommand) => {
+    requireAppWindow(event)
+    const command = parseModelCommand(input)
+    if (!command) return { status: 'failed', reason: 'invalid-configuration' }
+    const result = await runtime.modelCommand(command).catch((error: unknown) => {
+      if (command.action === 'discover-provider-draft' && error instanceof RuntimeError && error.code === 'invalid-request') {
+        return { status: 'draft-discovery-unavailable' } as const
+      }
+      throw error
+    })
+    if (result.status !== 'sign-in-started') return result
+
+    try {
+      const url = new URL(result.authorizationUrl)
+      if (url.origin !== 'https://auth.openai.com' || url.pathname !== '/api/accounts/authorize'
+        || url.username || url.password) throw new Error('INVALID_AUTHORIZATION_URL')
+      await shell.openExternal(url.href)
+      return { status: 'sign-in-started', attemptId: result.attemptId }
+    } catch {
+      await runtime.modelCommand({ action: 'cancel-sign-in', attemptId: result.attemptId }).catch(() => undefined)
+      return { status: 'failed', reason: 'provider-unavailable' }
+    }
+  })
+  ipcMain.handle(desktopChannel.exportConversation, async (event, workspaceId: unknown, sessionId: unknown) => {
+    const window = requireAppWindow(event)
+    try {
+      const session = await requireSession(workspaceId, sessionId)
+      const selection = await dialog.showSaveDialog(window, {
+        defaultPath: `${session.id}.jsonl`,
+        filters: [{ name: 'JSON Lines', extensions: ['jsonl'] }],
+      })
+      if (selection.canceled || !selection.filePath) return 'canceled'
+      requireAppWindow(event)
+      const snapshot = await runtime.readConversation(session.id)
+      await writeConversationExport(selection.filePath, snapshot)
+      return 'saved'
+    } catch {
+      return 'failed'
+    }
+  })
   ipcMain.handle(desktopChannel.setLanguagePreference, (event, preference: unknown) => {
     requireAppWindow(event)
     if (!isLanguagePreference(preference)) throw new TypeError('INVALID_LANGUAGE_PREFERENCE')
@@ -205,6 +312,8 @@ async function start(): Promise<void> {
     })
     window.once('ready-to-show', () => window.show())
     window.on('closed', () => {
+      for (const observation of observations.values()) observation.abort()
+      observations.clear()
       mainWindow = undefined
     })
 

@@ -1,17 +1,19 @@
-import { useId, useRef, useState } from "react";
+import { useId, useRef } from "react";
 import type { SessionSummary, Workspace, WorkspaceOpenFailure } from "../shared/desktop";
 import { Button, IconButton } from "./board-ui/buttons";
 import { Tooltip } from "./board-ui/tooltip";
-import { AddGlyph, ChatGlyph, CopyGlyph, FolderGlyph } from "./icons";
+import { ChatErrorCard } from "./chat-error-card";
+import { AddGlyph, FolderGlyph } from "./icons";
 import type { Messages } from "./messages";
 
 export type ProjectSessions =
-  | { status: "opening" | "loading" | "failed" }
+  | { status: "opening" | "loading" }
+  | { status: "failed"; legacy?: boolean }
   | { status: "folder-failed"; reason: WorkspaceOpenFailure }
   | { status: "ready"; sessions: SessionSummary[] };
 
 export type WorkspaceTarget =
-  | { kind: "draft"; workspaceId: string }
+  | { kind: "draft"; workspaceId: string; draftId: string }
   | {
       kind: "session";
       workspaceId: string;
@@ -35,7 +37,7 @@ export function ProjectRow({ workspace, branch, selectedSessionId, messages, tog
   const expanded = branch !== undefined;
   const loading = branch?.status === "opening" || branch?.status === "loading";
   const error = branch?.status === "folder-failed" ? messages.folderFailures[branch.reason]
-    : branch?.status === "failed" ? messages.sessionListError : null;
+    : branch?.status === "failed" ? (branch.legacy ? messages.legacyRuntime : messages.chatListError) : null;
 
   return (
     <li className="project-row">
@@ -62,7 +64,7 @@ export function ProjectRow({ workspace, branch, selectedSessionId, messages, tog
         <IconButton
           className="action icon-action plus-action"
           icon={AddGlyph}
-          label={messages.newSession}
+          label={messages.newChat}
           data-testid="new-session"
           disabled={branch?.status === "opening" || branch?.status === "folder-failed"}
           onClick={draft}
@@ -78,8 +80,8 @@ export function ProjectRow({ workspace, branch, selectedSessionId, messages, tog
       >
         {expanded && (
           <>
-            <span id={branchLabelId} hidden>{messages.projectSessions(workspace.name)}</span>
-            {loading && <p className="project-feedback" role="status">{messages.loadingSessions}</p>}
+            <span id={branchLabelId} hidden>{messages.projectChats(workspace.name)}</span>
+            {loading && <p className="project-feedback" role="status">{messages.loadingChats}</p>}
             {error && (
               <div className="project-feedback">
                 <p role="alert" data-testid="session-list-error">{error}</p>
@@ -101,10 +103,7 @@ export function ProjectRow({ workspace, branch, selectedSessionId, messages, tog
                       data-testid="session-row"
                       onClick={() => select(session.id)}
                     >
-                      <span className="action-content">
-                        <ChatGlyph />
-                        <span className="project-label">{session.title}</span>
-                      </span>
+                      <span className="project-label">{session.title}</span>
                     </Button>
                   </li>
                 ))}
@@ -117,90 +116,31 @@ export function ProjectRow({ workspace, branch, selectedSessionId, messages, tog
   );
 }
 
-function SessionDetails({ messages, workspaceId, session }: {
-  messages: Messages;
-  workspaceId: string;
-  session: SessionSummary;
-}) {
-  const headingId = useId();
-  const copyLabelId = useId();
-  const [copyStatus, setCopyStatus] = useState<"idle" | "pending" | "copied" | "failed">("idle");
-
-  async function copySessionId() {
-    if (copyStatus === "pending") return;
-    setCopyStatus("pending");
-    try {
-      await window.foina.copySessionId(workspaceId, session.id);
-      setCopyStatus("copied");
-    } catch {
-      setCopyStatus("failed");
-    }
-  }
-
-  return (
-    <section className="session-details" aria-labelledby={headingId} data-testid="session-details">
-      <h1 id={headingId}>{session.title}</h1>
-      <dl className="session-metadata">
-        <dt>{messages.sessionId}</dt>
-        <dd>
-          <code data-testid="session-id">{session.id}</code>
-          <span id={copyLabelId} hidden>{messages.copySessionId}</span>
-          <Tooltip trigger={(
-            <Button
-              className="action session-copy"
-              aria-labelledby={copyLabelId}
-              aria-disabled={copyStatus === "pending"}
-              data-testid="copy-session-id"
-              onClick={() => void copySessionId()}
-            >
-              <span className="action-content"><CopyGlyph />{messages.copy}</span>
-            </Button>
-          )}>
-            {messages.copySessionId}
-          </Tooltip>
-        </dd>
-      </dl>
-      <p className="session-feedback" role="status" data-testid="session-copy-status">
-        {copyStatus === "copied" ? messages.sessionIdCopied : copyStatus === "failed" ? messages.sessionCopyError : null}
-      </p>
-    </section>
-  );
-}
-
 export function SessionContent({ target, messages, retry }: {
   target: WorkspaceTarget;
   messages: Messages;
   retry: (workspaceId: string, sessionId: string) => void;
 }) {
-  const draftLabelId = useId();
-  if (target.kind === "draft") {
-    return (
-      <section className="session-draft" aria-labelledby={draftLabelId} data-testid="session-draft">
-        <span id={draftLabelId} hidden>{messages.newSession}</span>
-      </section>
-    );
-  }
+  if (target.kind === "draft") return null;
 
   switch (target.details.status) {
     case "ready":
       return (
-        <SessionDetails
-          key={target.details.session.id}
-          session={target.details.session}
-          workspaceId={target.workspaceId}
-          messages={messages}
-        />
+        <div className="chat-heading" data-testid="session-details">
+          <h1>{target.details.session.title}</h1>
+        </div>
       );
     case "failed":
       return (
         <div className="session-details session-open-error">
-          <p role="alert">{messages.sessionOpenError}</p>
-          <Button className="action" onClick={() => retry(target.workspaceId, target.sessionId)}>
-            {messages.retry}
-          </Button>
+          <ChatErrorCard message={messages.chatOpenError}>
+            <Button className="action" onClick={() => retry(target.workspaceId, target.sessionId)}>
+              {messages.retry}
+            </Button>
+          </ChatErrorCard>
         </div>
       );
     case "loading":
-      return <p className="session-details session-feedback" role="status">{messages.openingSession}</p>;
+      return <p className="session-details session-feedback" role="status">{messages.openingChat}</p>;
   }
 }

@@ -1,4 +1,5 @@
 import type { Session } from '../../../../packages/runtime/src/client'
+import type { ConversationUpdate, ModelCommand, ModelCommandResult, ModelRef, SubmitResult } from '../../../../packages/runtime/src/conversation'
 
 export type AppLanguage = 'en' | 'zh-Hans'
 export type LanguagePreference = 'system' | AppLanguage
@@ -36,6 +37,13 @@ export type WorkspaceOpenResult =
   | { status: 'failed'; reason: WorkspaceOpenFailure }
 
 export type SessionSummary = Pick<Session, 'id' | 'title' | 'createdAt'>
+export type DesktopModelResult = Exclude<ModelCommandResult, { status: 'sign-in-started' }>
+  | { status: 'sign-in-started'; attemptId: string }
+  | { status: 'draft-discovery-unavailable' }
+export type DesktopConversationEvent = { observationId: string } & (
+  | { update: ConversationUpdate }
+  | { error: 'unavailable' | 'legacy-runtime-active' }
+)
 
 export interface DesktopBridge {
   readonly platform: DesktopPlatform
@@ -45,6 +53,17 @@ export interface DesktopBridge {
   listSessions(workspaceId: string): Promise<SessionSummary[]>
   openSession(workspaceId: string, sessionId: string): Promise<SessionSummary>
   copySessionId(workspaceId: string, sessionId: string): Promise<void>
+  submitPrompt(input: {
+    workspaceId: string; sessionId?: string; requestId: string; text: string;
+    model?: ModelRef; retryRunId?: string
+  }): Promise<SubmitResult>
+  startObservation(workspaceId: string, sessionId: string, observationId: string): Promise<void>
+  stopObservation(observationId: string): Promise<void>
+  onConversation(listener: (event: DesktopConversationEvent) => void): () => void
+  cancelRun(workspaceId: string, sessionId: string, runId: string): Promise<void>
+  setSessionModel(workspaceId: string, sessionId: string, model: ModelRef): Promise<void>
+  modelCommand(command: ModelCommand): Promise<DesktopModelResult>
+  exportConversation(workspaceId: string, sessionId: string): Promise<'saved' | 'canceled' | 'failed'>
   setLanguagePreference(preference: LanguagePreference): Promise<DesktopState>
   setThemePreference(preference: ThemePreference): Promise<DesktopState>
 }
@@ -62,6 +81,14 @@ export const desktopChannel = {
   listSessions: 'desktop:list-sessions',
   openSession: 'desktop:open-session',
   copySessionId: 'desktop:copy-session-id',
+  submitPrompt: 'desktop:submit-prompt',
+  startObservation: 'desktop:start-observation',
+  stopObservation: 'desktop:stop-observation',
+  conversation: 'desktop:conversation-event',
+  cancelRun: 'desktop:cancel-run',
+  setSessionModel: 'desktop:set-session-model',
+  modelCommand: 'desktop:model-command',
+  exportConversation: 'desktop:export-conversation',
   setLanguagePreference: 'desktop:set-language-preference',
   setThemePreference: 'desktop:set-theme-preference',
 } as const

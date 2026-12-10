@@ -3,13 +3,15 @@ import {
   AlertCircleIcon,
   ArrowDown01Icon,
   ArrowLeft01Icon,
+  ArrowUp02Icon,
+  ArtificialIntelligence02Icon,
   BubbleChatIcon,
   Cancel01Icon,
-  Copy01Icon,
   FolderClosedIcon,
   FolderOpenIcon,
   Layout01Icon,
   Settings02Icon,
+  StopIcon,
   Sun03Icon,
   TranslationIcon,
 } from "@hugeicons/core-free-icons";
@@ -48,8 +50,12 @@ export function DownGlyph(props: IconProps) {
   return <Glyph icon={ArrowDown01Icon} {...props} />;
 }
 
-export function CopyGlyph() {
-  return <Glyph icon={Copy01Icon} />;
+export function SendGlyph(props: IconProps) {
+  return <Glyph icon={ArrowUp02Icon} {...props} />;
+}
+
+export function StopGlyph(props: IconProps) {
+  return <Glyph icon={StopIcon} {...props} />;
 }
 
 export function ChatGlyph() {
@@ -66,6 +72,10 @@ export function FolderGlyph({ open }: { open: boolean }) {
 
 export function SettingsGlyph() {
   return <Glyph icon={Settings02Icon} />;
+}
+
+export function ModelProvidersGlyph() {
+  return <Glyph icon={ArtificialIntelligence02Icon} />;
 }
 
 export function ThemeGlyph() {

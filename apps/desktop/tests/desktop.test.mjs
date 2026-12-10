@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { access, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, join, sep } from "node:path";
+import { createServer } from "node:http";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { _electron, expect } from "@playwright/test";
@@ -11,7 +12,25 @@ import { createRuntimeFixture } from "./runtime-fixture.mjs";
 const desktopDirectory = fileURLToPath(new URL("../", import.meta.url));
 const mainEntry = fileURLToPath(new URL("../out/main/index.js", import.meta.url));
 
-async function createFixture(t) {
+function dropSubmitAcknowledgments(ipcMain, remaining) {
+  const handle = ipcMain.handle;
+  globalThis.foinaLostSubmitAcknowledgments = [];
+  ipcMain.handle = (channel, listener) => {
+    if (channel !== "desktop:submit-prompt") return handle.call(ipcMain, channel, listener);
+    ipcMain.handle = handle;
+    return handle.call(ipcMain, channel, async (event, input) => {
+      const result = await listener(event, input);
+      if (result.status === "accepted" && remaining > 0) {
+        remaining -= 1;
+        globalThis.foinaLostSubmitAcknowledgments.push(input.requestId);
+        throw new Error("Simulated lost submit acknowledgment");
+      }
+      return result;
+    });
+  };
+}
+
+async function createFixture(t, { lostSubmitAcknowledgments = 0 } = {}) {
   await access(mainEntry);
   const directory = await mkdtemp(join(tmpdir(), "foina-desktop-"));
   const runtime = createRuntimeFixture(join(directory, "runtime"));
@@ -55,8 +74,10 @@ async function createFixture(t) {
   await writeFile(
     entry,
     [
-      'const { app } = require("electron");',
+      'const { app, ipcMain } = require("electron");',
       `app.setPath("userData", ${JSON.stringify(userData)});`,
+      ...(lostSubmitAcknowledgments > 0
+        ? [`(${dropSubmitAcknowledgments.toString()})(ipcMain, ${lostSubmitAcknowledgments});`] : []),
       `require(${JSON.stringify(mainEntry)});`,
     ].join("\n"),
   );
@@ -143,7 +164,415 @@ async function expectTheme(app, window, preference) {
   await expect.poll(() => app.evaluate(({ nativeTheme }) => nativeTheme.themeSource)).toBe(preference);
   const isDark = await app.evaluate(({ nativeTheme }) => nativeTheme.shouldUseDarkColors);
   await expect.poll(() => window.evaluate(() => matchMedia("(prefers-color-scheme: dark)").matches)).toBe(isDark);
+  if (await window.evaluate(() => matchMedia("(forced-colors: none)").matches)) {
+    await expect.poll(() => window.evaluate(() => {
+      const root = document.documentElement;
+      return {
+        thumb: getComputedStyle(root, "::-webkit-scrollbar-thumb").backgroundColor,
+        track: getComputedStyle(root, "::-webkit-scrollbar-track").backgroundColor,
+        button: getComputedStyle(root, "::-webkit-scrollbar-button").display,
+        width: getComputedStyle(root, "::-webkit-scrollbar").width,
+        standardColor: getComputedStyle(root).scrollbarColor,
+        standardWidth: getComputedStyle(root).scrollbarWidth,
+      };
+    })).toEqual({
+      thumb: isDark ? "rgb(85, 85, 85)" : "rgb(184, 184, 184)",
+      track: "rgba(0, 0, 0, 0)", button: "none", width: "6px", standardColor: "auto", standardWidth: "auto",
+    });
+  }
 }
+
+async function createConversationProvider(t) {
+  const pending = new Map();
+  const requests = [];
+  const credential = "foina-fixture-credential-marker";
+  const chunk = { id: "chatcmpl-fixture", model: "deterministic-model", object: "chat.completion.chunk", created: 1 };
+
+  function startReply(response) {
+    response.writeHead(200, { "content-type": "text/event-stream" });
+    return {
+      delta(content) {
+        if (!response.destroyed) response.write(`data: ${JSON.stringify({
+          ...chunk, choices: [{ index: 0, delta: { role: "assistant", content }, finish_reason: null }],
+        })}\n\n`);
+      },
+      finish() {
+        if (response.destroyed) return;
+        response.end(`data: ${JSON.stringify({
+          ...chunk, choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+        })}\n\ndata: [DONE]\n\n`);
+      },
+    };
+  }
+
+  const server = createServer(async (request, response) => {
+    try {
+      if (request.url !== "/v1/chat/completions") {
+        response.writeHead(404).end();
+        return;
+      }
+      const buffers = [];
+      for await (const data of request) buffers.push(data);
+      const { messages } = JSON.parse(Buffer.concat(buffers).toString("utf8"));
+      requests.push(messages);
+      const prompt = messages.at(-1).content;
+      if (prompt === "Try the repaired connection" && request.headers.authorization !== `Bearer ${credential}`) {
+        response.writeHead(401).end(credential);
+        return;
+      }
+      const reply = startReply(response);
+      if (prompt.startsWith("Write a short title")) {
+        pending.set("title", reply);
+      } else if (prompt === "Remember the word cedar") {
+        reply.delta("I remember");
+        pending.set("opening", reply);
+      } else if (prompt === "What word did I give you?") {
+        const contextMatches = messages.some(({ role, content }) => role === "user" && content === "Remember the word cedar")
+          && messages.some(({ role, content }) => role === "assistant" && content === "I remember cedar.");
+        reply.delta(contextMatches ? "The word was cedar." : "Context missing");
+        reply.finish();
+      } else if (prompt === "Stop this reply") {
+        reply.delta("Retained partial reply");
+        pending.set("cancel", reply);
+      } else if (prompt === "Try the repaired connection") {
+        reply.delta("Connection restored.");
+        reply.finish();
+      } else {
+        reply.delta("Unexpected prompt");
+        reply.finish();
+      }
+    } catch {
+      response.destroy();
+    }
+  });
+
+  await new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", resolve);
+  });
+  t.after(async () => {
+    await new Promise((resolve, reject) => {
+      server.close((error) => error ? reject(error) : resolve());
+      server.closeAllConnections();
+    });
+  });
+
+  return {
+    baseUrl: `http://127.0.0.1:${server.address().port}/v1`,
+    credential,
+    requests,
+    async release(key, text) {
+      await expect.poll(() => pending.has(key)).toBe(true);
+      const reply = pending.get(key);
+      pending.delete(key);
+      reply.delta(text);
+      reply.finish();
+    },
+  };
+}
+
+test("reuses a draft request after visiting settings unless the selected model changes", { timeout: 45_000 }, async (t) => {
+  const fixture = await createFixture(t, { lostSubmitAcknowledgments: 2 });
+  await writeFile(fixture.preferencesFile, JSON.stringify({ version: 1, languagePreference: "en", recentWorkspaces: [] }));
+  const provider = await createConversationProvider(t);
+  const { client, observer } = fixture.runtime;
+  await client.connect();
+  const configuration = await observer.modelCommand({ action: "save-provider", provider: {
+    label: "Local fixture", protocol: "openai-completions", baseUrl: provider.baseUrl, auth: "none",
+    models: [
+      { id: "deterministic-model", label: "Original model" },
+      { id: "alternate-model", label: "Alternate model" },
+    ],
+  } });
+  assert.equal(configuration.status, "configuration");
+
+  const { app, window } = await fixture.launch();
+  await respondToPicker(app, window.getByTestId("sidebar-open"), fixture.first);
+  const project = projectButton(window, fixture.first);
+  await project.hover();
+  await project.locator("..").getByTestId("new-session").click();
+  const draft = window.getByTestId("session-draft");
+  const prompt = draft.getByTestId("chat-prompt");
+  const modelPicker = draft.getByTestId("chat-model");
+  const send = draft.getByRole("button", { name: "Send", exact: true });
+  const submitError = draft.getByRole("alert").getByText("Foina could not send the message. Try again.");
+  const lost = () => app.evaluate(() => globalThis.foinaLostSubmitAcknowledgments);
+  const text = "Recover this draft";
+  await modelPicker.click();
+  await window.getByRole("option", { name: /^Original model.*Local fixture$/ }).click();
+  await prompt.fill(text);
+
+  await send.click();
+  await expect.poll(lost).toHaveLength(1);
+  await expect(submitError).toBeVisible();
+  await expect(prompt).toHaveValue(text);
+  const [originalSession] = await observer.listSessions(fixture.first);
+  const original = await observer.readConversation(originalSession.id);
+  assert.equal(original.runs.length, 1);
+  const [originalRun] = original.runs;
+  assert.equal(originalRun.model.modelId, "deterministic-model");
+
+  await expect.poll(async () => {
+    const result = await observer.modelCommand({ action: "configuration" });
+    return result.status === "configuration" ? result.configuration.recentModel : null;
+  }).toEqual(originalRun.model);
+  await window.getByTestId("settings-open").click();
+  await expect(window.getByTestId("settings-page")).toBeVisible();
+  await expect(draft).toBeHidden();
+  await window.getByTestId("settings-back").click();
+  await expect(prompt).toHaveValue(text);
+  await expect(modelPicker).toContainText("Original model");
+
+  await send.click();
+  await expect.poll(lost).toEqual([originalRun.requestId, originalRun.requestId]);
+  await expect(submitError).toBeVisible();
+  await expect(prompt).toHaveValue(text);
+  assert.deepEqual((await observer.listSessions(fixture.first)).map(({ id }) => id), [originalSession.id]);
+  assert.equal((await observer.readConversation(originalSession.id)).runs.length, 1);
+
+  await modelPicker.click();
+  await window.getByRole("option", { name: /^Alternate model.*Local fixture$/ }).click();
+  await send.click();
+  await expect(draft).toHaveCount(0);
+  const sessions = await observer.listSessions(fixture.first);
+  assert.equal(sessions.length, 2);
+  const alternateSession = sessions.find(({ id }) => id !== originalSession.id);
+  const alternate = await observer.readConversation(alternateSession.id);
+  assert.equal(alternate.runs.length, 1);
+  const [alternateRun] = alternate.runs;
+  assert.notEqual(alternateRun.requestId, originalRun.requestId);
+  assert.equal(alternateRun.model.modelId, "alternate-model");
+  assert.equal(alternate.messages[0].text, text);
+});
+
+test("streams a desktop conversation, shares it with an independent observer, and cancels a Run", { timeout: 60_000 }, async (t) => {
+  const fixture = await createFixture(t);
+  await writeFile(fixture.preferencesFile, JSON.stringify({ version: 1, languagePreference: "en", recentWorkspaces: [] }));
+  const fake = await createConversationProvider(t);
+  const { client, observer } = fixture.runtime;
+  await client.connect();
+  const provider = {
+    label: "Local fixture", protocol: "openai-completions", baseUrl: fake.baseUrl, auth: "none",
+    models: [
+      { id: "deterministic-model", label: "Deterministic" },
+      { id: "long-model", label: "A deliberately long model name to exercise overflow in the compact chooser" },
+    ],
+  };
+  const configuration = await observer.modelCommand({ action: "save-provider", provider });
+  assert.equal(configuration.status, "configuration");
+
+  const { app, window } = await fixture.launch();
+  await window.evaluate(() => {
+    window.composerResizeErrors = [];
+    window.addEventListener("error", (event) => {
+      if (event.message.startsWith("ResizeObserver")) window.composerResizeErrors.push(event.message);
+    });
+  });
+  await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setContentSize(640, 520));
+  await respondToPicker(app, window.getByTestId("sidebar-open"), fixture.first);
+  const project = projectButton(window, fixture.first);
+  await project.hover();
+  await project.locator("..").getByTestId("new-session").click();
+  await expect(window.getByTestId("session-draft")).toBeAttached();
+  const prompt = window.getByTestId("chat-prompt");
+  await expect(prompt).toBeVisible();
+  assert.deepEqual(await observer.listSessions(fixture.first), []);
+  const initialPromptHeight = (await prompt.boundingBox()).height;
+  await prompt.fill(Array.from({ length: 40 }, (_, index) => `Draft line ${index + 1}`).join("\n"));
+  const grownPrompt = await prompt.evaluate((element) => ({
+    height: element.getBoundingClientRect().height,
+    cap: Math.min(innerHeight * 0.28, 12 * Number.parseFloat(getComputedStyle(document.documentElement).fontSize)),
+    scrollable: element.scrollHeight > element.clientHeight,
+  }));
+  assert(grownPrompt.height > initialPromptHeight && grownPrompt.height <= grownPrompt.cap + 1);
+  assert(grownPrompt.scrollable);
+  await prompt.fill("Wrapping draft text ".repeat(10));
+  const narrowPromptHeight = (await prompt.boundingBox()).height;
+  await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setContentSize(1040, 520));
+  await expect.poll(async () => (await prompt.boundingBox()).height).toBeLessThan(narrowPromptHeight);
+  await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setContentSize(640, 520));
+  await expect.poll(async () => (await prompt.boundingBox()).height).toBe(narrowPromptHeight);
+  await prompt.fill("Remember the word cedar");
+  await window.getByRole("button", { name: "Model settings", exact: true }).click();
+  await expect(window.getByTestId("model-settings")).toBeVisible();
+  await expect(window.getByTestId("settings-model-providers")).toHaveAttribute("aria-current", "page");
+  await expect(window.getByTestId("settings-theme")).toBeHidden();
+  await window.getByTestId("settings-back").click();
+  await expect(prompt).toHaveValue("Remember the word cedar");
+  await expect(window.getByRole("button", { name: "Model settings", exact: true })).toBeFocused();
+  const modelPicker = window.getByTestId("chat-model");
+  await modelPicker.click();
+  const model = window.getByRole("option", { name: /^Deterministic.*Local fixture$/ });
+  const optionFits = await model.evaluate((option) => {
+    const menu = option.closest("[role=listbox]").getBoundingClientRect();
+    const vendor = option.querySelector(".model-option-provider").getBoundingClientRect();
+    const icon = option.querySelector("svg");
+    const iconBounds = icon.getBoundingClientRect();
+    const label = option.querySelector(".model-option-label").getBoundingClientRect();
+    const center = ({ top, height }) => top + height / 2;
+    return vendor.width > 0 && vendor.right <= menu.right && getComputedStyle(icon).stroke !== "none"
+      && Math.abs(center(iconBounds) - center(label) - 1) < 0.75;
+  });
+  assert(optionFits, "The model icon and provider fit inside the compact chooser");
+  await model.click();
+  await expect(modelPicker.locator("svg")).toHaveCount(1);
+  const shortModelWidth = (await modelPicker.boundingBox()).width;
+  await modelPicker.press("Enter");
+  await window.getByRole("option", { name: /^A deliberately long model name/ }).click();
+  assert((await modelPicker.boundingBox()).width > shortModelWidth, "The button grows with the model name");
+  await modelPicker.press("Enter");
+  await model.click();
+
+  const send = window.getByRole("button", { name: "Send", exact: true });
+  const stop = window.getByRole("button", { name: "Stop", exact: true });
+  const timeline = window.getByTestId("conversation-messages");
+  await send.click();
+  await expect(timeline.getByText("I remember", { exact: true })).toBeVisible();
+  await expect(window.locator(".workspace")).toHaveCSS("corner-top-left-shape", "superellipse(1.1)");
+  await expect(window.getByTestId("tab-chat")).toHaveCSS("corner-top-left-shape", /^(round|superellipse\(1\))$/);
+  await expect(window.locator(".composer-form")).toHaveCSS("corner-top-left-shape", "superellipse(1.1)");
+  await expect(window.locator(".composer-form")).toHaveCSS("border-top-left-radius", "14px");
+  await expect(timeline.locator('[data-role="user"]')).toHaveCSS("corner-top-left-shape", "superellipse(1.1)");
+  const assistantFillsColumn = await timeline.evaluate((list) => {
+    const style = getComputedStyle(list);
+    const contentWidth = list.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
+    const replyWidth = list.querySelector('[data-role="assistant"]').getBoundingClientRect().width;
+    return Math.abs(contentWidth - replyWidth) < 1;
+  });
+  assert(assistantFillsColumn, "The assistant message fills the message column");
+  await expect(sessionButton(window, "Remember the word cedar")).toHaveAttribute("aria-current", "true");
+  const [session] = await observer.listSessions(fixture.first);
+  const sessionId = session.id;
+  await expect(window.getByTestId("session-id")).toHaveCount(0);
+
+  const observation = observer.observeConversation(sessionId, AbortSignal.timeout(15_000))[Symbol.asyncIterator]();
+  try {
+    const initial = await observation.next();
+    assert.equal(initial.done, false);
+    assert.equal(initial.value.type, "snapshot");
+    assert.deepEqual(initial.value.snapshot.messages.map(({ role, text }) => [role, text]), [
+      ["user", "Remember the word cedar"], ["assistant", "I remember"],
+    ]);
+    assert.equal(initial.value.snapshot.runs[0].status, "running");
+
+    await fake.release("title", "Cedar conversation");
+    await expect(sessionButton(window, "Cedar conversation")).toHaveAttribute("aria-current", "true");
+    const heading = window.getByRole("heading", { name: "Cedar conversation", exact: true });
+    await expect(heading).toBeVisible();
+    await expect(heading).toHaveCSS("font-weight", "400");
+    const titleBar = heading.locator("..");
+    await expect(titleBar).toHaveCSS("height", "32px");
+    await expect(window.getByRole("tablist")).toHaveCSS("height", "32px");
+    const bar = await titleBar.boundingBox();
+    const title = await heading.boundingBox();
+    assert(title.x >= bar.x && title.x - bar.x <= 16, "The chat title starts at the leading edge");
+    await expect(timeline.getByText("I remember", { exact: true })).toBeVisible();
+    await fake.release("opening", " cedar.");
+
+    const updates = [];
+    for (;;) {
+      const { done, value } = await observation.next();
+      assert.equal(done, false);
+      updates.push(value);
+      if (value.type === "run" && value.run.status === "completed") break;
+    }
+    assert.deepEqual(updates.filter(({ type }) => type === "text").map(({ text }) => text), [" cedar."]);
+  } finally {
+    await observation.return();
+  }
+
+  await expect(timeline.getByText("I remember cedar.", { exact: true })).toBeVisible();
+  await expect(timeline.getByRole("listitem")).toHaveCount(2);
+  await expect(send).toBeVisible();
+  await expect(window.getByText("Reply complete", { exact: true })).toHaveCount(0);
+  const first = await observer.readConversation(sessionId);
+  assert.deepEqual(first.messages.map(({ text }) => text), ["Remember the word cedar", "I remember cedar."]);
+  assert.equal(first.runs[0].status, "completed");
+
+  await prompt.fill("What word did I give you?");
+  await send.click();
+  await expect(timeline.getByText("The word was cedar.", { exact: true })).toBeVisible();
+  await expect(send).toBeVisible();
+  await prompt.fill("Stop this reply");
+  await send.click();
+  await expect(timeline.getByText("Retained partial reply", { exact: true })).toBeVisible();
+  await stop.click();
+  await expect(timeline.getByText("Run canceled", { exact: true })).toBeVisible();
+  await expect(timeline.getByTestId("chat-error-card")).toHaveCount(0);
+  await fake.release("cancel", " later content");
+  const final = await observer.readConversation(sessionId);
+  assert.deepEqual(final.runs.map(({ status }) => status), ["completed", "completed", "canceled"]);
+  assert.deepEqual(final.messages.map(({ text }) => text), [
+    "Remember the word cedar", "I remember cedar.", "What word did I give you?", "The word was cedar.",
+    "Stop this reply", "Retained partial reply",
+  ]);
+  await expect(timeline.getByRole("listitem")).toHaveCount(6);
+  await expect(timeline.getByText("Retained partial reply", { exact: true })).toBeVisible();
+  await expect(prompt).toBeEnabled();
+  assert.equal(fake.requests.length, 4);
+
+  await prompt.fill("Try the repaired connection");
+  await send.click();
+  const errorCard = timeline.getByTestId("chat-error-card");
+  await expect(errorCard).toHaveCount(1);
+  await expect(errorCard.getByRole("alert")).toHaveCount(1);
+  await expect(errorCard.getByText("Run failed", { exact: true })).toBeVisible();
+  await expect(errorCard.getByText("The provider rejected the credentials. Update them and try again.")).toBeVisible();
+  await expect(errorCard.locator("svg")).toHaveCount(1);
+  const errorColor = await window.evaluate(() =>
+    matchMedia("(prefers-color-scheme: dark)").matches ? "rgb(255, 143, 143)" : "rgb(180, 35, 35)",
+  );
+  await expect(errorCard).toHaveCSS("color", errorColor);
+  const failed = await observer.readConversation(sessionId);
+  assert.equal(failed.runs.at(-1).failure, "invalid-credentials");
+  assert(!JSON.stringify(failed).includes(fake.credential));
+
+  const repaired = await observer.modelCommand({ action: "save-provider", provider: {
+    ...provider, id: configuration.configuration.connections[0].id, auth: "api-key", apiKey: fake.credential,
+  } });
+  assert.equal(repaired.status, "configuration");
+  assert(!JSON.stringify(repaired).includes(fake.credential));
+  await window.getByRole("button", { name: "Try again", exact: true }).click();
+  await expect(timeline.getByText("Connection restored.", { exact: true })).toBeVisible();
+  await expect(send).toBeVisible();
+  await expect(errorCard.getByRole("alert")).toHaveCount(0);
+  await expect(timeline.getByText("Try the repaired connection", { exact: true })).toHaveCount(1);
+  assert.deepEqual((await observer.listSessions(fixture.first)).map(({ id }) => id), [sessionId]);
+  await expect(timeline).not.toContainText(fake.credential);
+  assert.deepEqual((await observer.readConversation(sessionId)).runs.slice(-2).map(({ status }) => status), ["failed", "completed"]);
+
+  await prompt.fill(Array.from({ length: 40 }, (_, index) => `Draft line ${index + 1}`).join("\n"));
+  const scrollArea = window.getByTestId("conversation-scroll");
+  await expect.poll(() => scrollArea.evaluate((area) => {
+    const chat = area.closest('[data-testid="conversation"]');
+    const composer = chat.querySelector(".composer").getBoundingClientRect();
+    const lastMessage = area.querySelector("li:last-child").getBoundingClientRect();
+    const bottom = area.getBoundingClientRect().bottom;
+    return Math.abs(bottom - chat.getBoundingClientRect().bottom) < 1
+      && bottom > composer.top && lastMessage.bottom <= composer.top + 1
+      && area.scrollHeight > area.clientHeight
+      && area.scrollHeight - area.clientHeight - area.scrollTop < 2;
+  })).toBe(true);
+  assert.deepEqual(await window.evaluate(() => window.composerResizeErrors), [],
+    "Resizing the Composer keeps the timeline pinned without renderer errors");
+
+  const exportPath = join(fixture.first, "Conversation.jsonl");
+  await app.evaluate(({ dialog }, path) => {
+    dialog.showSaveDialog = async () => ({ canceled: false, filePath: path });
+  }, exportPath);
+  await expect(window.getByRole("button", { name: "Export JSONL", exact: true })).toHaveCount(0);
+  const result = await window.evaluate(async (id) => {
+    const { activeWorkspace } = await window.foina.getState();
+    return window.foina.exportConversation(activeWorkspace.id, id);
+  }, sessionId);
+  assert.equal(result, "saved");
+  const exported = await readFile(exportPath, "utf8");
+  assert(!exported.includes(fake.credential));
+  const [header, ...rows] = exported.trimEnd().split("\n").map(JSON.parse);
+  assert.equal(header.type, "session");
+  assert.equal(header.session.id, sessionId);
+  assert.equal(rows.filter(({ type }) => type === "message").at(-1).message.text, "Connection restored.");
+});
 
 test("opens, cancels, retries, and switches workspaces from the built desktop app", async (t) => {
   const fixture = await createFixture(t);
@@ -195,7 +624,8 @@ test("opens, cancels, retries, and switches workspaces from the built desktop ap
   await expect(chat).toHaveCount(0);
   await sessionButton(window, firstSession.title).press("Enter");
   await expect(chat).toHaveAttribute("aria-selected", "true");
-  await expect(window.getByTestId("session-id")).toHaveText(firstSession.id);
+  const firstHeading = window.getByRole("heading", { name: firstSession.title, exact: true });
+  await expect(firstHeading).toBeVisible();
   await expect(editor).toBeVisible();
   await expect(firstProject).toHaveAttribute("data-open", "true");
   await window.getByRole("main").hover();
@@ -207,7 +637,7 @@ test("opens, cancels, retries, and switches workspaces from the built desktop ap
   await expect(firstProject).toHaveAttribute("data-open", "true");
   await expect(firstProject).not.toHaveAttribute("aria-current");
   await expect(secondProject).toHaveAttribute("data-open", "true");
-  await expect(window.getByTestId("session-id")).toHaveText(firstSession.id);
+  await expect(firstHeading).toBeVisible();
   await respondToPicker(app, addProject, null);
   await expectExpandedProject(window, fixture.second);
   await expect(addProject).toBeFocused();
@@ -255,7 +685,7 @@ test("opens, cancels, retries, and switches workspaces from the built desktop ap
   await expect(editor).toHaveAttribute("aria-selected", "true");
   await sessionButton(window, secondSession.title).press("Enter");
   await expect(chat).toHaveAttribute("aria-selected", "true");
-  await expect(window.getByTestId("session-id")).toHaveText(secondSession.id);
+  await expect(window.getByRole("heading", { name: secondSession.title, exact: true })).toBeVisible();
 });
 
 test("restores saved projects, language, and theme behind an isolated preload", async (t) => {
@@ -287,8 +717,10 @@ test("restores saved projects, language, and theme behind an isolated preload", 
   assert.deepEqual(exposed, {
     require: "undefined",
     members: [
-      "copySessionId", "getState", "listSessions", "openSession", "openWorkspace",
-      "pickWorkspace", "platform", "setLanguagePreference", "setThemePreference",
+      "cancelRun", "copySessionId", "exportConversation", "getState", "listSessions",
+      "modelCommand", "onConversation", "openSession", "openWorkspace", "pickWorkspace",
+      "platform", "setLanguagePreference", "setSessionModel", "setThemePreference",
+      "startObservation", "stopObservation", "submitPrompt",
     ],
   });
 
@@ -313,7 +745,7 @@ test("restores saved projects, language, and theme behind an isolated preload", 
   const settingsSidebar = window.getByTestId("settings-sidebar");
   const page = window.getByTestId("settings-page");
   const back = settingsSidebar.getByTestId("settings-back");
-  await expect(settingsSidebar.getByRole("button")).toHaveCount(1);
+  await expect(settingsSidebar.getByRole("button")).toHaveCount(3);
   await expect(back).toBeFocused();
   await expect(page).toBeVisible();
   await expect(page.getByTestId("settings-back")).toHaveCount(0);
@@ -334,6 +766,16 @@ test("restores saved projects, language, and theme behind an isolated preload", 
 
   const language = window.getByTestId("settings-language");
   const theme = window.getByTestId("settings-theme");
+  const general = window.getByTestId("settings-general");
+  const modelProviders = window.getByTestId("settings-model-providers");
+  await expect(general).toHaveAttribute("aria-current", "page");
+  await expect(window.getByTestId("model-settings")).toBeHidden();
+  await modelProviders.press("Enter");
+  await expect(modelProviders).toHaveAttribute("aria-current", "page");
+  await expect(general).not.toHaveAttribute("aria-current", "page");
+  await expect(language).toBeHidden();
+  await expect(window.getByTestId("model-settings")).toBeVisible();
+  await general.press("Enter");
   await selectSetting(window, "language", "English");
   await expect(language).toHaveAccessibleName(/Language/);
   await expect(theme).toHaveAccessibleName(/Theme/);
@@ -366,6 +808,8 @@ test("restores saved projects, language, and theme behind an isolated preload", 
   await expect(theme).toHaveAccessibleName(/主题/);
   await expect(theme).toContainText("深色");
   await expect(back).toHaveAccessibleName("返回应用");
+  await expect(general).toHaveAccessibleName("常规");
+  await expect(modelProviders).toHaveAccessibleName("模型供应商");
   await fixture.close();
 
   const restarted = await fixture.launch();
@@ -439,9 +883,8 @@ test("selects project Sessions and reconnects to them from a new desktop window"
   const addProject = window.getByTestId("sidebar-open");
   const firstProject = projectButton(window, fixture.first);
   const secondProject = projectButton(window, fixture.second);
-  const firstBranch = window.getByRole("group", { name: `Sessions in ${basename(fixture.first)}`, exact: true });
-  const secondBranch = window.getByRole("group", { name: `Sessions in ${basename(fixture.second)}`, exact: true });
-  const sessionId = window.getByTestId("session-id");
+  const firstBranch = window.getByRole("group", { name: `Chats in ${basename(fixture.first)}`, exact: true });
+  const secondBranch = window.getByRole("group", { name: `Chats in ${basename(fixture.second)}`, exact: true });
   await assert.rejects(observer.connect(), { code: "unavailable" });
   await expectSidebarRowGap(firstProject, secondProject);
 
@@ -449,7 +892,7 @@ test("selects project Sessions and reconnects to them from a new desktop window"
   const emptyAction = firstProject.locator("..").getByTestId("new-session");
   await expect(emptyAction).toBeEnabled();
   await expect(addProject).toHaveAccessibleName("Add project");
-  await expect(emptyAction).toHaveAccessibleName("New session");
+  await expect(emptyAction).toHaveAccessibleName("New chat");
   await expect(addProject).not.toHaveAttribute("aria-label");
   await expect(emptyAction).not.toHaveAttribute("aria-label");
   await expect(firstProject.locator("svg")).toHaveCount(1);
@@ -489,7 +932,7 @@ test("selects project Sessions and reconnects to them from a new desktop window"
 
   await firstProject.press("Tab");
   await expect(emptyAction.and(window.locator(":focus-visible"))).toBeFocused();
-  await expect(window.getByRole("tooltip").filter({ hasText: "New session" })).toBeVisible();
+  await expect(window.getByRole("tooltip").filter({ hasText: "New chat" })).toBeVisible();
   await expect.poll(async () => {
     try {
       return await observer.listSessions(fixture.first);
@@ -503,7 +946,7 @@ test("selects project Sessions and reconnects to them from a new desktop window"
 
   await emptyAction.press("Enter");
   await expect(window.getByTestId("session-draft")).toBeVisible();
-  await expect(sessionId).toHaveCount(0);
+  await expect(window.getByTestId("session-id")).toHaveCount(0);
   await expect(firstBranch.getByTestId("session-row")).toHaveCount(0);
   assert.deepEqual(await observer.listSessions(fixture.first), []);
 
@@ -522,36 +965,46 @@ test("selects project Sessions and reconnects to them from a new desktop window"
 
   const alphaRow = sessionButton(window, alpha.title);
   const betaRow = sessionButton(window, beta.title);
+  const alphaHeading = window.getByRole("heading", { name: alpha.title, exact: true });
+  const betaHeading = window.getByRole("heading", { name: beta.title, exact: true });
   await expectSidebarRowGap(firstProject, betaRow);
   await expectSidebarRowGap(betaRow, alphaRow);
   await expectSidebarRowGap(alphaRow, secondProject);
+  await expect(alphaRow.locator("svg")).toHaveCount(0);
+  const chatBounds = await alphaRow.boundingBox();
+  const projectHoverBounds = await hoverRow.boundingBox();
+  assert(Math.abs(chatBounds.width - projectHoverBounds.width) < 1);
+  assert(Math.abs(chatBounds.height - projectHoverBounds.height) < 1);
+  const regularWeight = await alphaRow.evaluate((button) => getComputedStyle(button).fontWeight);
   await alphaRow.press("Enter");
   await expect(alphaRow).toHaveAttribute("aria-current", "true");
+  await expect(alphaRow).toHaveCSS("font-weight", regularWeight);
   await expect(betaRow).not.toHaveAttribute("aria-current");
-  await expect(sessionId).toHaveText(alpha.id);
+  await expect(alphaHeading).toBeVisible();
   await betaRow.press("Enter");
   await expect(betaRow).toHaveAttribute("aria-current", "true");
   await expect(alphaRow).not.toHaveAttribute("aria-current");
-  await expect(sessionId).toHaveText(beta.id);
+  await expect(betaHeading).toBeVisible();
 
   await app.evaluate(({ clipboard }) => {
     clipboard.writeText = (text) => { globalThis.foinaTestClipboardText = text; };
   });
-  const copy = window.getByRole("button", { name: "Copy session ID", exact: true });
-  await expect(copy).not.toHaveAttribute("aria-label");
-  await copy.press("Enter");
+  await expect(window.getByRole("button", { name: "Copy session ID", exact: true })).toHaveCount(0);
+  await window.evaluate(async (id) => {
+    const { activeWorkspace } = await window.foina.getState();
+    await window.foina.copySessionId(activeWorkspace.id, id);
+  }, beta.id);
   await expect.poll(() => app.evaluate(() => globalThis.foinaTestClipboardText)).toBe(beta.id);
-  await expect(window.getByTestId("session-copy-status")).toHaveText("Session ID copied.");
 
   await respondToPicker(app, addProject, fixture.second);
   await expect(secondBranch.getByTestId("session-row")).toHaveCount(1);
   await expect(firstBranch.getByTestId("session-row")).toHaveCount(2);
-  await expect(sessionId).toHaveText(beta.id);
+  await expect(betaHeading).toBeVisible();
   const otherRow = sessionButton(window, other.title);
   await otherRow.press("Enter");
   await expect(otherRow).toHaveAttribute("aria-current", "true");
   await expect(betaRow).not.toHaveAttribute("aria-current");
-  await expect(sessionId).toHaveText(other.id);
+  await expect(window.getByRole("heading", { name: other.title, exact: true })).toBeVisible();
   await expect(secondBranch.getByTestId("session-row")).toHaveAccessibleName(other.title);
 
   const firstWorkspaceId = await window.evaluate(async (path) => {
@@ -567,10 +1020,10 @@ test("selects project Sessions and reconnects to them from a new desktop window"
 
   await alphaRow.press("Enter");
   await expect(alphaRow).toHaveAttribute("aria-current", "true");
-  await expect(sessionId).toHaveText(alpha.id);
+  await expect(alphaHeading).toBeVisible();
   await firstProject.press("Enter");
   await expect(firstBranch).toHaveCount(0);
-  await expect(sessionId).toHaveText(alpha.id);
+  await expect(alphaHeading).toBeVisible();
   await fixture.close();
 
   assert.deepEqual(await observer.connect(), identity);
@@ -595,7 +1048,7 @@ test("selects project Sessions and reconnects to them from a new desktop window"
   await expect(reopenedAlpha).not.toHaveAttribute("aria-current");
   await reopenedAlpha.press("Enter");
   await expect(reopenedAlpha).toHaveAttribute("aria-current", "true");
-  await expect(reopened.getByTestId("session-id")).toHaveText(alpha.id);
+  await expect(reopened.getByRole("heading", { name: alpha.title, exact: true })).toBeVisible();
   assert.deepEqual(await observer.connect(), identity);
   assert.equal((await observer.listSessions(fixture.first)).filter(({ id }) => id === alpha.id).length, 1);
 });
