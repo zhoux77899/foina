@@ -1,16 +1,21 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { I18nProvider } from "react-aria-components";
-import type { ModelConfiguration } from "../../../../packages/runtime/src/conversation";
-import type { DesktopState, SessionSummary, WorkspaceOpenFailure } from "../shared/desktop";
-import { Conversation } from "./chat";
+import type { ModelConfiguration, ModelRef, SubmitResult } from "../../../../packages/runtime/src/conversation";
+import type { DesktopBridge, DesktopState, SessionSummary, WorkspaceOpenFailure } from "../shared/desktop";
+import { Conversation, type ChatComposer } from "./chat";
 import { Button, IconButton } from "./board-ui/buttons";
 import { Toast, Toaster } from "./board-ui/toast";
 import { AddGlyph, SettingsGlyph } from "./icons";
 import { catalogs, type Messages } from "./messages";
+import { modelKey } from "./model-picker";
 import { ModelSettings } from "./model-settings";
 import { ProjectRow, SessionContent, type ProjectSessions, type WorkspaceTarget } from "./session-navigation";
 import { Settings, SettingsSidebar, type SettingsPage } from "./settings";
 import { WorkspaceTabs, type Pane } from "./workspace-tabs";
+
+type ChatPrompt = Omit<Parameters<DesktopBridge["submitPrompt"]>[0], "requestId"> & { model: ModelRef };
+type ChatRequest = { id: string; text: string; retryRunId?: string; modelKey: string | null; sending: boolean };
+const emptyComposer: ChatComposer = { text: "" };
 
 function Sidebar({ state, branches, target, busy, messages, add, toggleProject, retryProject, draft, select,
   openSettings, addRef, settingsRef }: {
@@ -86,7 +91,8 @@ export function App({ initialState, startupFailed = false }: { initialState: Des
   const [target, setTarget] = useState<WorkspaceTarget | null>(null);
   const [branches, setBranches] = useState(() => new Map<string, ProjectSessions>());
   const branchRequests = useRef(new Map<string, symbol>());
-  const promptTexts = useRef(new Map<string, string>());
+  const [chatComposers, setChatComposers] = useState(() => new Map<string, ChatComposer>());
+  const chatRequests = useRef(new Map<string, ChatRequest>());
   const titleWatches = useRef(new Map<string, () => void>());
   const draftRequest = useRef<symbol | null>(null);
   const [folderFailure, setFolderFailure] = useState<WorkspaceOpenFailure | null>(null);
@@ -170,6 +176,44 @@ export function App({ initialState, startupFailed = false }: { initialState: Des
   function openSettings(page: SettingsPage) {
     workspaceFocus.current = page === "general" ? "settings" : "model-settings";
     setSettingsPage(page);
+  }
+
+  function updateComposer(key: string, update: (composer: ChatComposer) => ChatComposer) {
+    setChatComposers((previous) => {
+      const composer = update(previous.get(key) ?? emptyComposer);
+      const next = new Map(previous);
+      if (composer.text || composer.draftModel || composer.sending) next.set(key, composer);
+      else next.delete(key);
+      return next;
+    });
+  }
+
+  async function submitChatPrompt(key: string, input: ChatPrompt) {
+    const previous = chatRequests.current.get(key);
+    if (previous?.sending) return;
+
+    const { text, retryRunId, model, sessionId } = input;
+    const keyForModel = modelKey(model);
+    const id = previous?.text === text && previous.retryRunId === retryRunId && previous.modelKey === keyForModel
+      ? previous.id : crypto.randomUUID();
+    const request = { id, text, retryRunId, modelKey: keyForModel, sending: true };
+    chatRequests.current.set(key, request);
+    updateComposer(key, (composer) => ({ ...composer, draftModel: sessionId ? undefined : model, sending: true }));
+
+    let result: SubmitResult | undefined;
+    try {
+      result = await window.foina.submitPrompt({ ...input, requestId: id });
+      chatRequests.current.delete(key);
+      return result;
+    } finally {
+      request.sending = false;
+      const accepted = result?.status === "accepted";
+      updateComposer(key, (composer) => ({
+        text: accepted && !retryRunId && composer.text === text ? "" : composer.text,
+        draftModel: accepted && !sessionId ? undefined : composer.draftModel,
+        sending: false,
+      }));
+    }
   }
 
   function setBranch(workspaceId: string, branch?: ProjectSessions) {
@@ -463,14 +507,13 @@ export function App({ initialState, startupFailed = false }: { initialState: Des
                         sessionId={target.kind === "session" ? target.sessionId : undefined}
                         configuration={modelConfiguration}
                         messages={messages}
-                        initialText={promptTexts.current.get(conversationKey) ?? ""}
-                        onInput={(text) => {
-                          if (text) promptTexts.current.set(conversationKey, text);
-                          else promptTexts.current.delete(conversationKey);
-                        }}
-                        onConsumed={(text) => {
-                          if (promptTexts.current.get(conversationKey) === text) promptTexts.current.delete(conversationKey);
-                        }}
+                        composerState={chatComposers.get(conversationKey) ?? emptyComposer}
+                        onInput={(text) => updateComposer(conversationKey, (composer) => ({ ...composer, text }))}
+                        onDraftModel={(draftModel) => updateComposer(conversationKey, (composer) => ({ ...composer, draftModel }))}
+                        submitPrompt={(text, model, retryRunId) => submitChatPrompt(conversationKey, {
+                          workspaceId: target.workspaceId, sessionId: target.kind === "session" ? target.sessionId : undefined,
+                          text, model, retryRunId,
+                        })}
                         refreshModels={refreshModels}
                         onAccepted={(session) => { if (target.kind === "draft") acceptDraft(target, session); }}
                         onTitle={(title) => {

@@ -1,12 +1,14 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState, type Ref } from "react";
-import type { ConversationSnapshot, ConversationUpdate, ModelConfiguration, ModelRef, Run } from "../../../../packages/runtime/src/conversation";
+import type { ConversationSnapshot, ConversationUpdate, ModelConfiguration, ModelRef, Run, SubmitResult } from "../../../../packages/runtime/src/conversation";
 import type { SessionSummary } from "../shared/desktop";
 import { Button, IconButton } from "./board-ui/buttons";
 import { Textarea } from "./board-ui/textarea";
 import { ChatErrorCard } from "./chat-error-card";
 import { SendGlyph, StopGlyph } from "./icons";
 import type { Messages } from "./messages";
-import { modelKey, ModelPicker } from "./model-picker";
+import { ModelPicker } from "./model-picker";
+
+export type ChatComposer = { text: string; draftModel?: ModelRef; sending?: boolean };
 
 function applyUpdate(previous: ConversationSnapshot | null, event: ConversationUpdate): ConversationSnapshot | null {
   if (event.type === "snapshot") return event.snapshot;
@@ -33,7 +35,7 @@ function applyUpdate(previous: ConversationSnapshot | null, event: ConversationU
 }
 
 export function Conversation({
-  workspaceId, sessionId, configuration, messages, children, initialText, onInput, onConsumed,
+  workspaceId, sessionId, configuration, messages, children, composerState, onInput, onDraftModel, submitPrompt,
   onAccepted, onTitle, openSettings, settingsShortcutRef, refreshModels,
 }: {
   workspaceId: string;
@@ -41,9 +43,10 @@ export function Conversation({
   configuration: ModelConfiguration | null;
   messages: Messages;
   children: React.ReactNode;
-  initialText: string;
+  composerState: ChatComposer;
   onInput: (text: string) => void;
-  onConsumed: (text: string) => void;
+  onDraftModel: (model: ModelRef) => void;
+  submitPrompt: (text: string, model: ModelRef, retryRunId?: string) => Promise<SubmitResult | undefined>;
   onAccepted: (session: SessionSummary) => void;
   onTitle: (title: string) => void;
   openSettings: () => void;
@@ -51,16 +54,12 @@ export function Conversation({
   refreshModels: () => void;
 }) {
   const textLabel = useId();
-  const [text, setText] = useState(initialText);
+  const { text, draftModel, sending = false } = composerState;
   const [snapshot, setSnapshot] = useState<ConversationSnapshot | null>(null);
-  const [draftModel, setDraftModel] = useState<ModelRef | undefined>();
-  const [sending, setSending] = useState(false);
   const [changingModel, setChangingModel] = useState(false);
   const [notice, setNotice] = useState<{ kind: "error" | "status"; message: string } | null>(null);
   const [offline, setOffline] = useState<"unavailable" | "legacy-runtime-active" | null>(null);
   const [reconnect, setReconnect] = useState(0);
-  const request = useRef<{ id: string; text: string; retryRunId?: string; modelKey: string | null } | undefined>(undefined);
-  const pending = useRef(false);
   const timeline = useRef<HTMLDivElement>(null);
   const composer = useRef<HTMLDivElement>(null);
   const pinned = useRef(true);
@@ -133,7 +132,7 @@ export function Conversation({
 
   async function choose(model: ModelRef) {
     if (!sessionId) {
-      setDraftModel(model);
+      onDraftModel(model);
       return;
     }
     setChangingModel(true);
@@ -148,26 +147,12 @@ export function Conversation({
   }
 
   async function send(prompt: string, retry?: Run) {
-    if (!canSend || !prompt.trim() || pending.current) return;
-    pending.current = true;
+    if (!selected || !canSend || !prompt.trim()) return;
     setNotice(null);
-    setSending(true);
-    const selectedModelKey = modelKey(selected);
-    if (!request.current || request.current.text !== prompt || request.current.retryRunId !== retry?.id
-      || request.current.modelKey !== selectedModelKey) {
-      request.current = { id: crypto.randomUUID(), text: prompt, retryRunId: retry?.id, modelKey: selectedModelKey };
-    }
     try {
-      const result = await window.foina.submitPrompt({
-        workspaceId, sessionId, text: prompt, requestId: request.current.id, retryRunId: retry?.id,
-        ...(selected ? { model: selected } : {}),
-      });
-      request.current = undefined;
+      const result = await submitPrompt(prompt, selected, retry?.id);
+      if (!result) return;
       if (result.status === "accepted") {
-        if (!retry) {
-          onConsumed(prompt);
-          setText((previous) => previous === prompt ? "" : previous);
-        }
         pinned.current = true;
         if (!sessionId) onAccepted(result.session);
         setSnapshot((previous) => previous && !previous.runs.some((run) => run.id === result.run.id)
@@ -179,9 +164,6 @@ export function Conversation({
       }
     } catch {
       setNotice({ kind: "error", message: messages.submitFailed });
-    } finally {
-      pending.current = false;
-      setSending(false);
     }
   }
 
@@ -255,10 +237,7 @@ export function Conversation({
             rows={1}
             value={text}
             readOnly={sending}
-            onChange={(event) => {
-              setText(event.currentTarget.value);
-              onInput(event.currentTarget.value);
-            }}
+            onChange={(event) => onInput(event.currentTarget.value)}
             onKeyDown={(event) => {
               if (event.key === "Enter" && (event.ctrlKey || event.metaKey) && !event.nativeEvent.isComposing) {
                 event.preventDefault();

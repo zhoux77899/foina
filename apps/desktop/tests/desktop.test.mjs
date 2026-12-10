@@ -271,7 +271,7 @@ async function createConversationProvider(t) {
   };
 }
 
-test("reuses a draft request only when its model is unchanged after a lost submit acknowledgment", { timeout: 45_000 }, async (t) => {
+test("reuses a draft request after visiting settings unless the selected model changes", { timeout: 45_000 }, async (t) => {
   const fixture = await createFixture(t, { lostSubmitAcknowledgments: 2 });
   await writeFile(fixture.preferencesFile, JSON.stringify({ version: 1, languagePreference: "en", recentWorkspaces: [] }));
   const provider = await createConversationProvider(t);
@@ -311,6 +311,17 @@ test("reuses a draft request only when its model is unchanged after a lost submi
   assert.equal(original.runs.length, 1);
   const [originalRun] = original.runs;
   assert.equal(originalRun.model.modelId, "deterministic-model");
+
+  await expect.poll(async () => {
+    const result = await observer.modelCommand({ action: "configuration" });
+    return result.status === "configuration" ? result.configuration.recentModel : null;
+  }).toEqual(originalRun.model);
+  await window.getByTestId("settings-open").click();
+  await expect(window.getByTestId("settings-page")).toBeVisible();
+  await expect(draft).toBeHidden();
+  await window.getByTestId("settings-back").click();
+  await expect(prompt).toHaveValue(text);
+  await expect(modelPicker).toContainText("Original model");
 
   await send.click();
   await expect.poll(lost).toEqual([originalRun.requestId, originalRun.requestId]);
