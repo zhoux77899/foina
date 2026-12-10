@@ -1,4 +1,6 @@
 import type { Session } from './protocol'
+import type { AgentActivity } from './agent'
+import type { AgentAssistantTurn, AgentModelOutput, AgentTurnInput } from './agent-model'
 
 export type ModelProtocol = 'openai-completions' | 'openai-responses' | 'anthropic-messages' | 'google-generative-ai'
 
@@ -84,6 +86,7 @@ export interface ModelMessage {
 
 export interface RunModel {
   stream(messages: ModelMessage[], signal: AbortSignal): AsyncIterable<string>
+  turn?(input: AgentTurnInput, signal: AbortSignal, emit: (event: AgentModelOutput) => void): Promise<AgentAssistantTurn>
 }
 
 export interface ModelService {
@@ -114,11 +117,14 @@ export interface ConversationSnapshot {
   model: ModelRef | null
   messages: ConversationMessage[]
   runs: Run[]
+  activities: AgentActivity[]
   sequence: number
 }
 
 export type ConversationEvent = { sequence: number } & (
   | { type: 'run'; run: Run; messages: ConversationMessage[] }
+  | { type: 'message'; message: ConversationMessage }
+  | { type: 'activity'; activity: AgentActivity }
   | { type: 'text'; messageId: string; text: string }
   | { type: 'title'; title: string }
   | { type: 'model'; model: ModelRef }

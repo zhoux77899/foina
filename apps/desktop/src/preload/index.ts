@@ -22,6 +22,12 @@ const bridge: DesktopBridge = {
   },
   cancelRun: (workspaceId, sessionId, runId) =>
     ipcRenderer.invoke(desktopChannel.cancelRun, workspaceId, sessionId, runId),
+  answerAgentApproval: (workspaceId, sessionId, activityId, decision) =>
+    ipcRenderer.invoke(desktopChannel.answerAgentApproval, workspaceId, sessionId, activityId, decision),
+  agentOutput: (workspaceId, sessionId, activityId) =>
+    ipcRenderer.invoke(desktopChannel.agentOutput, workspaceId, sessionId, activityId),
+  agentSkills: (workspaceId) => ipcRenderer.invoke(desktopChannel.agentSkills, workspaceId),
+  trustProjectSkills: (workspaceId, trusted) => ipcRenderer.invoke(desktopChannel.trustProjectSkills, workspaceId, trusted),
   setSessionModel: (workspaceId, sessionId, model) =>
     ipcRenderer.invoke(desktopChannel.setSessionModel, workspaceId, sessionId, model),
   modelCommand: (command) => ipcRenderer.invoke(desktopChannel.modelCommand, command),

@@ -1,12 +1,13 @@
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
 import type { Socket } from 'node:net'
+import type { AgentActivity, AgentSkills, AgentToolOutput, ApprovalDecision, ApprovalResult } from './agent'
 import type {
   ConversationEvent, ConversationMessage, ModelCommand, ModelCommandResult, ModelConfiguration,
   ModelFailure, ModelOption, ModelProtocol, ModelRef, Run, SubmitPrompt, SubmitResult,
 } from './conversation'
 
 export const protocolVersion = 1
-export const conversationProtocolVersion = 1
+export const conversationProtocolVersion = 2
 export const socketTimeout = 2_000
 const frameLimit = 8 * 1024 * 1024
 
@@ -42,6 +43,10 @@ export type Command =
   | { command: 'submit-prompt'; input: SubmitPrompt }
   | { command: 'observe-conversation'; sessionId: string }
   | { command: 'cancel-run'; sessionId: string; runId: string }
+  | { command: 'answer-agent-approval'; sessionId: string; activityId: string; decision: ApprovalDecision }
+  | { command: 'agent-output'; sessionId: string; activityId: string }
+  | { command: 'agent-skills'; workspacePath: string }
+  | { command: 'trust-project-skills'; workspacePath: string; trusted: boolean }
   | { command: 'set-session-model'; sessionId: string; model: ModelRef }
   | { command: 'model'; input: ModelCommand }
 
@@ -58,7 +63,8 @@ export function validText(value: unknown): value is string {
 export function commandSocketTimeout(command: Command): number {
   if (command.command === 'observe-conversation') return 0
   if (command.command === 'model') return 45_000
-  if (command.command === 'submit-prompt') return 10_000
+  if (command.command === 'submit-prompt' || command.command === 'cancel-run'
+    || command.command === 'agent-skills' || command.command === 'trust-project-skills') return 10_000
   return socketTimeout
 }
 
@@ -186,10 +192,61 @@ export function isConversationMessage(value: unknown): value is ConversationMess
     && (value.role === 'user' || value.role === 'assistant') && typeof value.text === 'string'
 }
 
+export function isApprovalDecision(value: unknown): value is ApprovalDecision {
+  return value === 'approve' || value === 'deny'
+}
+
+export function isApprovalResult(value: unknown): value is ApprovalResult {
+  return isRecord(value) && (value.status === 'accepted' || value.status === 'stale')
+}
+
+export function isAgentToolOutput(value: unknown): value is AgentToolOutput {
+  return isRecord(value) && typeof value.text === 'string'
+    && (value.exitCode === undefined || Number.isSafeInteger(value.exitCode))
+    && (value.truncated === undefined || typeof value.truncated === 'boolean')
+}
+
+export function isAgentSkills(value: unknown): value is AgentSkills {
+  return isRecord(value) && typeof value.projectTrusted === 'boolean' && Array.isArray(value.skills)
+    && value.skills.every((skill: unknown) => isRecord(skill) && validText(skill.name)
+      && validText(skill.description) && validText(skill.path) && (skill.source === 'personal' || skill.source === 'project'))
+}
+
+function isAgentTool(value: unknown): boolean {
+  if (!isRecord(value)) return false
+  if (value.action === 'invalid') return typeof value.name === 'string'
+  if (!validText(value.path)) return false
+  if (value.action === 'use_skill') return validText(value.name) && (value.source === 'personal' || value.source === 'project')
+  if (typeof value.external !== 'boolean') return false
+  switch (value.action) {
+    case 'read_file': return (value.startLine === undefined || Number.isSafeInteger(value.startLine))
+      && (value.endLine === undefined || Number.isSafeInteger(value.endLine))
+    case 'list_directory': return true
+    case 'search_files': return validText(value.query) && typeof value.caseSensitive === 'boolean'
+    case 'edit_file': return typeof value.diff === 'string' && (value.mode === 'create' || value.mode === 'update')
+    case 'run_command': return validText(value.command) && (value.shell === 'powershell' || value.shell === 'sh')
+    default: return false
+  }
+}
+
+export function isAgentActivity(value: unknown): value is AgentActivity {
+  if (!isRecord(value) || !validText(value.id) || !validText(value.runId) || !validText(value.afterMessageId)) return false
+  if (value.kind === 'thinking') return typeof value.summary === 'string'
+    && ['running', 'completed', 'interrupted'].includes(value.status as string)
+  return value.kind === 'tool' && isAgentTool(value.tool)
+    && ['pending', 'running', 'succeeded', 'failed', 'denied', 'expired', 'interrupted'].includes(value.status as string)
+    && (value.failure === undefined || validText(value.failure))
+    && (value.hasOutput === undefined || typeof value.hasOutput === 'boolean')
+    && (value.exitCode === undefined || Number.isSafeInteger(value.exitCode))
+    && (value.truncated === undefined || typeof value.truncated === 'boolean')
+}
+
 export function isConversationEvent(value: unknown): value is ConversationEvent {
   if (!isRecord(value) || !isSequence(value.sequence)) return false
   switch (value.type) {
     case 'run': return isRun(value.run) && Array.isArray(value.messages) && value.messages.every(isConversationMessage)
+    case 'message': return isConversationMessage(value.message)
+    case 'activity': return isAgentActivity(value.activity)
     case 'text': return validText(value.messageId) && typeof value.text === 'string'
     case 'title': return validText(value.title)
     case 'model': return isModelRef(value.model)

@@ -21,7 +21,15 @@ bun run dev
 
 Choose **Add project** in the sidebar and pick a folder. Select a project to browse its chats, or choose **New chat** beside the project name. The first message saves the chat and starts generating a reply and title. Use **Stop** to end the current reply and keep the text already shown.
 
-On your next launch, expand a saved project and select a chat to reopen it with its history and model selection. New chats start with the most recently used model. You can change the model before sending your next message. When you switch providers, the new provider receives the previous chat messages as context for that request.
+On your next launch, expand a saved project and select a chat to reopen it with its history and model selection. New chats start with the most recently used model. You can change the model before sending your next message. A later request can include earlier messages and approved tool results in its context, including when you switch providers.
+
+### Work with the agent
+
+The agent can ask to read a text file, list or search a directory, edit a text file, or run a shell command. The chat shows each request in order. Review the target and scope, the proposed edit, or the command and working directory. Choose **Approve once** or **Deny**. An explicit absolute path can target a file or directory outside the project. The agent receives each result and can continue in the same reply.
+
+On Windows, a command runs in PowerShell. On macOS and Linux, it runs in the system `sh`. Approved commands run noninteractively with your operating system account's file and network access. **Stop** cancels the current Run and stops a running command. Force-killing the Runtime or explicitly detaching a process from the shell can leave an already running process alive. The chat retains completed results and can expand captured output and provider-supplied thinking summaries. Reopening the app shows saved activity without executing it again.
+
+Use the skills control in the composer or type `$skill-name` to start a request with an installed [Agent Skill](https://agentskills.io/specification). Foina discovers personal skills in `~/.agents/skills` and project skills in `.agents/skills` after you trust that project in the skills control. The model can also select an available skill. Each file, search, edit, or command requested by a skill uses the same approval flow.
 
 ### Connect a model
 
@@ -34,6 +42,8 @@ Add the model IDs you want to use, or select **Fetch model list** when the serve
 On Windows the Runtime stores its database and protected credentials in `%LOCALAPPDATA%\foina`. On macOS the directory is `~/Library/Application Support/Foina/runtime`. On Linux it is `${XDG_DATA_HOME:-~/.local/share}/foina/runtime`. Custom provider definitions are in `~/.foina/providers.json`. Credentials are saved separately in the Runtime directory with access limited to the current OS user.
 
 On Windows, the first launch after upgrade copies the existing Session database from `%LOCALAPPDATA%\Foina Runtime` to the new location. If the older Runtime is still running, use the Command line column in Task Manager's Details view to find the process whose `runtime.js --directory` argument points to the old directory. Stop that process, then retry. The older database remains available as a backup.
+
+If the app reports an earlier Runtime is still running after upgrading, stop the process with the `runtime.js --directory` argument for your current Runtime directory and retry. The new Runtime opens the existing Session database and expires pending approvals from interrupted Runs.
 
 ## Verify the desktop app
 
@@ -48,7 +58,7 @@ For just the build step, run `bun run build`. To try the native folder picker, l
 
 ## Architecture
 
-The local Foina Runtime owns Session storage and stays running after the desktop closes. The desktop and planned CLI use the same Foina application interface for Sessions and Runs. The Runtime drives the agent loop and uses a Foina adapter backed by Pi's `pi-ai` for model access. [Local Runtime and Session storage](docs/adr/0001-local-runtime-and-session-storage.md) · [Conversation and Run persistence](docs/adr/0002-persist-conversations-in-sqlite.md) · [Pi upstream](https://github.com/earendil-works/pi)
+The local Foina Runtime owns Session storage and stays running after the desktop closes. The desktop and planned CLI use the same Foina application interface for Sessions and Runs. The Runtime drives the agent loop and uses a Foina adapter backed by Pi's `pi-ai` for model access. [Local Runtime and Session storage](docs/adr/0001-local-runtime-and-session-storage.md) · [Conversation and Run persistence](docs/adr/0002-persist-conversations-in-sqlite.md) · [Agent tool execution](docs/adr/0003-own-agent-tool-execution-in-the-runtime.md) · [Pi upstream](https://github.com/earendil-works/pi)
 
 ## Contributing
 

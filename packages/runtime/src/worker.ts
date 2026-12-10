@@ -51,12 +51,13 @@ async function observeConversation(
   const { snapshot, unsubscribe } = runs.observe(sessionId, enqueue)
   const closed = new Promise<void>((resolve) => socket.once('close', resolve))
   try {
-    const { session, model, sequence, messages, runs: history } = snapshot
+    const { session, model, sequence, messages, runs: history, activities } = snapshot
     tail = (async () => {
       await peer.send(successResult({ type: 'snapshot', model, sequence }))
       await peer.send(successResult(session))
       for (const message of messages) await peer.send(successResult({ type: 'snapshot-message', message }))
       for (const run of history) await peer.send(successResult({ type: 'snapshot-run', run }))
+      for (const activity of activities) await peer.send(successResult({ type: 'snapshot-activity', activity }))
       await peer.send(successResult({ type: 'snapshot-end' }))
     })().catch(() => { socket.destroy() })
     await closed
@@ -118,7 +119,19 @@ async function handleConnection(
           await observeConversation(socket, peer, runs, command.sessionId)
           break
         case 'cancel-run':
-          await peer.send(successResult(runs.cancel(command.sessionId, command.runId)))
+          await peer.send(successResult(await runs.cancel(command.sessionId, command.runId)))
+          break
+        case 'answer-agent-approval':
+          await peer.send(successResult(runs.answerApproval(command.sessionId, command.activityId, command.decision)))
+          break
+        case 'agent-output':
+          await peer.send(successResult(runs.output(command.sessionId, command.activityId)))
+          break
+        case 'agent-skills':
+          await peer.send(successResult(await runs.skills(command.workspacePath)))
+          break
+        case 'trust-project-skills':
+          await peer.send(successResult(await runs.setProjectTrust(command.workspacePath, command.trusted)))
           break
         case 'set-session-model':
           runs.setModel(command.sessionId, command.model)

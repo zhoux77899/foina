@@ -196,10 +196,18 @@ async function createConversationProvider(t) {
           ...chunk, choices: [{ index: 0, delta: { role: "assistant", content }, finish_reason: null }],
         })}\n\n`);
       },
-      finish() {
+      callRead(path) {
+        if (!response.destroyed) response.write(`data: ${JSON.stringify({
+          ...chunk, choices: [{ index: 0, finish_reason: null, delta: {
+            role: "assistant", tool_calls: [{ index: 0, id: `call_fixture_read_${requests.length}`, type: "function",
+              function: { name: "read_file", arguments: JSON.stringify({ path }) } }],
+          } }],
+        })}\n\n`);
+      },
+      finish(reason = "stop") {
         if (response.destroyed) return;
         response.end(`data: ${JSON.stringify({
-          ...chunk, choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+          ...chunk, choices: [{ index: 0, delta: {}, finish_reason: reason }],
         })}\n\ndata: [DONE]\n\n`);
       },
     };
@@ -236,6 +244,13 @@ async function createConversationProvider(t) {
         pending.set("cancel", reply);
       } else if (prompt === "Try the repaired connection") {
         reply.delta("Connection restored.");
+        reply.finish();
+      } else if (prompt === "Read the project README" || prompt === "Request the README again") {
+        reply.delta("I will request the README.");
+        reply.callRead("README.md");
+        reply.finish("tool_calls");
+      } else if (messages.at(-1).role === "tool") {
+        reply.delta(prompt.includes("immutable-read-marker") ? "I received the README." : "The request was denied.");
         reply.finish();
       } else {
         reply.delta("Unexpected prompt");
@@ -574,6 +589,95 @@ test("streams a desktop conversation, shares it with an independent observer, an
   assert.equal(rows.filter(({ type }) => type === "message").at(-1).message.text, "Connection restored.");
 });
 
+test("answers tool approvals with the keyboard, reopens saved output, and controls project skill trust", { timeout: 60_000 }, async (t) => {
+  const fixture = await createFixture(t);
+  await writeFile(fixture.preferencesFile, JSON.stringify({ version: 1, languagePreference: "en", recentWorkspaces: [] }));
+  const readme = join(fixture.first, "README.md");
+  const skillDirectory = join(fixture.first, ".agents", "skills", "foina-desktop-fixture");
+  const original = "# Notes\n\nimmutable-read-marker <strong>plain source</strong>\n";
+  await writeFile(readme, original);
+  await mkdir(skillDirectory, { recursive: true });
+  await writeFile(join(skillDirectory, "SKILL.md"),
+    "---\nname: foina-desktop-fixture\ndescription: Use the test skill.\n---\nThe test instructions.\n");
+  const fake = await createConversationProvider(t);
+  const { client, observer } = fixture.runtime;
+  await client.connect();
+  await observer.modelCommand({ action: "save-provider", provider: {
+    label: "Local fixture", protocol: "openai-completions", baseUrl: fake.baseUrl, auth: "none",
+    models: [{ id: "deterministic-model", label: "Deterministic" }],
+  } });
+  const session = await observer.createSession(fixture.first, "Approval keyboard test");
+  const { app, window } = await fixture.launch();
+  await respondToPicker(app, window.getByTestId("sidebar-open"), fixture.first);
+  await sessionButton(window, session.title).press("Enter");
+  await window.getByTestId("chat-model").press("Enter");
+  await window.getByRole("option", { name: /^Deterministic.*Local fixture$/ }).press("Enter");
+  const prompt = window.getByTestId("chat-prompt");
+  const skills = window.getByRole("button", { name: "Skills", exact: true });
+  const projectSkill = window.getByRole("button", { name: /^\$foina-desktop-fixture/ });
+  await skills.press("Enter");
+  await expect(window.getByRole("button", { name: "Trust project skills" })).toBeVisible();
+  await expect(projectSkill).toHaveCount(0);
+  await window.getByRole("button", { name: "Trust project skills" }).press("Enter");
+  await expect(projectSkill).toBeVisible();
+  await projectSkill.press("Enter");
+  await expect(prompt).toHaveValue("$foina-desktop-fixture ");
+  await expect(prompt).toBeFocused();
+  await skills.press("Enter");
+  const revoke = window.getByRole("button", { name: "Stop trusting project skills" });
+  await expect(revoke).toBeEnabled();
+  await revoke.press("Enter");
+  await expect(projectSkill).toHaveCount(0);
+  await window.keyboard.press("Escape");
+  const tools = window.getByTestId("chat-tool-activity");
+  const first = tools.first();
+  const sendPrompt = process.platform === "darwin" ? "Meta+Enter" : "Control+Enter";
+  await prompt.fill("Read the project README");
+  await prompt.press(sendPrompt);
+  await expect(first).toHaveAttribute("data-status", "pending");
+  await expect(first).toContainText("Read file");
+  await expect(first).toContainText(fixture.first);
+  await expect(first).toContainText("README.md");
+  await expect(prompt).toBeFocused();
+  const approve = first.getByRole("button", { name: "Approve once" });
+  const deny = first.getByRole("button", { name: "Deny" });
+  await window.keyboard.press("Shift+Tab");
+  await expect(deny).toBeFocused();
+  await window.keyboard.press("Shift+Tab");
+  await expect(approve).toBeFocused();
+  await window.keyboard.press("Enter");
+  await expect(first).toHaveAttribute("data-status", "succeeded");
+  await expect(window.getByText("I received the README.", { exact: true })).toBeVisible();
+  await expect(first.locator("pre")).toHaveCount(0);
+  await writeFile(readme, "Changed after approval.\n");
+
+  await prompt.fill("Request the README again");
+  await prompt.press(sendPrompt);
+  await expect(tools).toHaveCount(2);
+  await expect(tools.last()).toHaveAttribute("data-status", "pending");
+  await window.keyboard.press("Shift+Tab");
+  await expect(tools.last().getByRole("button", { name: "Deny" })).toBeFocused();
+  await window.keyboard.press("Space");
+  await expect(tools.last()).toHaveAttribute("data-status", "denied");
+  await expect(window.getByText("The request was denied.", { exact: true })).toBeVisible();
+  await expect(tools.last().getByRole("button", { name: "Output" })).toHaveCount(0);
+
+  await fixture.close();
+  await fixture.runtime.stop();
+  const reopened = (await fixture.launch()).window;
+  await projectButton(reopened, fixture.first).press("Enter");
+  await sessionButton(reopened, session.title).press("Enter");
+  const saved = reopened.getByTestId("chat-tool-activity").first();
+  await expect(saved).toHaveAttribute("data-status", "succeeded");
+  const output = saved.getByRole("button", { name: "Output" });
+  await expect(output).toHaveAttribute("aria-expanded", "false");
+  await output.press("Enter");
+  await expect(output).toHaveAttribute("aria-expanded", "true");
+  const raw = saved.locator("pre");
+  await expect.poll(() => raw.textContent()).toBe(original);
+  await expect(raw.locator("strong")).toHaveCount(0);
+});
+
 test("opens, cancels, retries, and switches workspaces from the built desktop app", async (t) => {
   const fixture = await createFixture(t);
   const firstSession = await fixture.runtime.client.createSession(fixture.first, "First project session");
@@ -717,10 +821,10 @@ test("restores saved projects, language, and theme behind an isolated preload", 
   assert.deepEqual(exposed, {
     require: "undefined",
     members: [
-      "cancelRun", "copySessionId", "exportConversation", "getState", "listSessions",
+      "agentOutput", "agentSkills", "answerAgentApproval", "cancelRun", "copySessionId", "exportConversation", "getState", "listSessions",
       "modelCommand", "onConversation", "openSession", "openWorkspace", "pickWorkspace",
       "platform", "setLanguagePreference", "setSessionModel", "setThemePreference",
-      "startObservation", "stopObservation", "submitPrompt",
+      "startObservation", "stopObservation", "submitPrompt", "trustProjectSkills",
     ],
   });
 

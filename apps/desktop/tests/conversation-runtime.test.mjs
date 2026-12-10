@@ -178,7 +178,8 @@ test('deduplicates drafts, preserves partial output, and recovers an interrupted
   assert.equal(interrupted.status, 'accepted');
   await nextMatching(joined, (event) => event.type === 'text' && event.text === 'Partial reply');
   const history = provider.requests.find((messages) => messages.at(-1).content === 'Interrupt this reply');
-  assert.deepEqual(history.map(({ role, content }) => [role, content]), [
+  assert.equal(history[0].role, 'system');
+  assert.deepEqual(history.slice(1).map(({ role, content }) => [role, content]), [
     ['user', 'Remember cedar'], ['assistant', 'Remembered cedar'], ['user', 'Pause this reply'],
     ['assistant', 'Retried successfully'], ['user', 'Interrupt this reply'],
   ]);

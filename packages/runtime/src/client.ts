@@ -1,6 +1,7 @@
-import { spawn } from 'node:child_process'
+import { spawn, type ChildProcess } from 'node:child_process'
 import { createConnection, type Socket } from 'node:net'
 import { setTimeout } from 'node:timers/promises'
+import type { AgentSkills, AgentToolOutput, ApprovalDecision, ApprovalResult } from './agent'
 import {
   defaultRuntimeDirectory, existingLegacyRuntimeDirectory, readDiscovery, requirePrivateDirectory, type Discovery,
 } from './discovery'
@@ -8,7 +9,8 @@ import type {
   ConversationSnapshot, ConversationUpdate, ModelCommand, ModelCommandResult, ModelRef, SubmitPrompt, SubmitResult,
 } from './conversation'
 import {
-  commandSocketTimeout, conversationProtocolVersion, createPeer, isConversationEvent, isConversationMessage, isErrorCode, isIdentity,
+  commandSocketTimeout, conversationProtocolVersion, createPeer, isAgentActivity, isAgentSkills, isAgentToolOutput,
+  isApprovalResult, isConversationEvent, isConversationMessage, isErrorCode, isIdentity,
   isModelCommandResult, isModelRef, isRecord, isRun, isSecret, isSequence, isSession, isSubmitResult, matchesProof,
   newSecret, proof, protocolVersion, RuntimeError, type Command, type RuntimeIdentity, type Session,
 } from './protocol'
@@ -35,6 +37,10 @@ export interface RuntimeClient {
   readConversation(sessionId: string, signal?: AbortSignal): Promise<ConversationSnapshot>
   observeConversation(sessionId: string, signal?: AbortSignal): AsyncIterable<ConversationUpdate>
   cancelRun(sessionId: string, runId: string): Promise<boolean>
+  answerAgentApproval(sessionId: string, activityId: string, decision: ApprovalDecision): Promise<ApprovalResult>
+  agentOutput(sessionId: string, activityId: string): Promise<AgentToolOutput | null>
+  agentSkills(workspacePath: string): Promise<AgentSkills>
+  trustProjectSkills(workspacePath: string, trusted: boolean): Promise<AgentSkills>
   setSessionModel(sessionId: string, model: ModelRef): Promise<void>
   modelCommand(command: ModelCommand): Promise<ModelCommandResult>
 }
@@ -45,8 +51,9 @@ interface Connection {
 }
 
 const startupTimeout = 8_000
+const launchRetryDelay = 250
 
-function launchRuntime({ executable, entry, env }: RuntimeLaunch, directory: string): Promise<void> {
+function launchRuntime({ executable, entry, env }: RuntimeLaunch, directory: string): Promise<ChildProcess> {
   return new Promise((resolve, reject) => {
     const child = spawn(executable, [entry, '--directory', directory], {
       detached: true,
@@ -57,7 +64,7 @@ function launchRuntime({ executable, entry, env }: RuntimeLaunch, directory: str
     child.on('error', (cause) => reject(new RuntimeError('unavailable', { cause })))
     child.once('spawn', () => {
       child.unref()
-      resolve()
+      resolve(child)
     })
   })
 }
@@ -72,7 +79,8 @@ function readResult(response: unknown): unknown {
 
 function readRuntimeIdentity(value: unknown): RuntimeIdentity {
   if (!isRecord(value) || !isIdentity(value)) throw new RuntimeError('incompatible')
-  if (value.conversationVersion === undefined) throw new RuntimeError('legacy-runtime-active')
+  if (value.conversationVersion === undefined || (isSequence(value.conversationVersion)
+    && value.conversationVersion < conversationProtocolVersion)) throw new RuntimeError('legacy-runtime-active')
   if (value.conversationVersion !== conversationProtocolVersion) throw new RuntimeError('incompatible')
   return { id: value.id, pid: value.pid }
 }
@@ -100,7 +108,7 @@ async function readSnapshot(peer: ReturnType<typeof createPeer>, sessionId: stri
   const session = readResult(await peer.read())
   if (!isSession(session) || session.id !== sessionId) throw new RuntimeError('incompatible')
   const snapshot: ConversationSnapshot = {
-    session, sequence: initial.sequence, model: initial.model, messages: [], runs: [],
+    session, sequence: initial.sequence, model: initial.model, messages: [], runs: [], activities: [],
   }
   for (;;) {
     const part = readResult(await peer.read())
@@ -112,6 +120,10 @@ async function readSnapshot(peer: ReturnType<typeof createPeer>, sessionId: stri
       }
       if (part.type === 'snapshot-run' && isRun(part.run)) {
         snapshot.runs.push(part.run)
+        continue
+      }
+      if (part.type === 'snapshot-activity' && isAgentActivity(part.activity)) {
+        snapshot.activities.push(part.activity)
         continue
       }
     }
@@ -166,7 +178,8 @@ export function createRuntimeClient({
   async function discover(): Promise<Connection> {
     await requirePrivateDirectory(directory)
     const deadline = Date.now() + startupTimeout
-    let started = false
+    let launched: ChildProcess | undefined
+    let nextLaunch = 0
     for (;;) {
       try {
         const discovery = await readDiscovery(directory)
@@ -174,13 +187,13 @@ export function createRuntimeClient({
         return { discovery, identity }
       } catch (error) {
         if (!(error instanceof RuntimeError) || error.code !== 'unavailable') throw error
-        if (!started && directory === defaultRuntimeDirectory() && await legacyRuntimeActive()) {
+        if (!launched && directory === defaultRuntimeDirectory() && await legacyRuntimeActive()) {
           throw new RuntimeError('legacy-runtime-active')
         }
         if (!launch || Date.now() >= deadline) throw error
-        if (!started) {
-          await launchRuntime(launch, directory)
-          started = true
+        if (Date.now() >= nextLaunch && (!launched || launched.exitCode !== null || launched.signalCode !== null)) {
+          nextLaunch = Date.now() + launchRetryDelay
+          launched = await launchRuntime(launch, directory)
         }
         await setTimeout(75)
       }
@@ -279,6 +292,26 @@ export function createRuntimeClient({
     async cancelRun(sessionId, runId) {
       const result = await request(await connect(), { command: 'cancel-run', sessionId, runId })
       if (typeof result !== 'boolean') throw new RuntimeError('incompatible')
+      return result
+    },
+    async answerAgentApproval(sessionId, activityId, decision) {
+      const result = await request(await connect(), { command: 'answer-agent-approval', sessionId, activityId, decision })
+      if (!isApprovalResult(result)) throw new RuntimeError('incompatible')
+      return result
+    },
+    async agentOutput(sessionId, activityId) {
+      const result = await request(await connect(), { command: 'agent-output', sessionId, activityId })
+      if (result !== null && !isAgentToolOutput(result)) throw new RuntimeError('incompatible')
+      return result
+    },
+    async agentSkills(workspacePath) {
+      const result = await request(await connect(), { command: 'agent-skills', workspacePath })
+      if (!isAgentSkills(result)) throw new RuntimeError('incompatible')
+      return result
+    },
+    async trustProjectSkills(workspacePath, trusted) {
+      const result = await request(await connect(), { command: 'trust-project-skills', workspacePath, trusted })
+      if (!isAgentSkills(result)) throw new RuntimeError('incompatible')
       return result
     },
     async setSessionModel(sessionId, model) {

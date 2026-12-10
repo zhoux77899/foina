@@ -3,7 +3,7 @@ import { opendir, realpath } from 'node:fs/promises'
 import { isAbsolute, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import {
-  encodeFrame, isModelRef, isRecord, modelRef, parseModelCommand, RuntimeError, successResult,
+  encodeFrame, isApprovalDecision, isModelRef, isRecord, modelRef, parseModelCommand, RuntimeError, successResult,
   validText, type Command, type Session,
 } from './protocol'
 
@@ -30,6 +30,12 @@ export function readCommand(value: unknown): Command {
       if (value.command === 'cancel-run' && validText(value.runId)) {
         return { command: value.command, sessionId: value.sessionId, runId: value.runId }
       }
+      if (validText(value.activityId)) {
+        if (value.command === 'agent-output') return { command: value.command, sessionId: value.sessionId, activityId: value.activityId }
+        if (value.command === 'answer-agent-approval' && isApprovalDecision(value.decision)) {
+          return { command: value.command, sessionId: value.sessionId, activityId: value.activityId, decision: value.decision }
+        }
+      }
       if (value.command === 'set-session-model' && isModelRef(value.model)) {
         return { command: value.command, sessionId: value.sessionId, model: modelRef(value.model) }
       }
@@ -39,6 +45,10 @@ export function readCommand(value: unknown): Command {
       if (input) return { command: value.command, input }
     }
     if (validText(value.workspacePath) && isAbsolute(value.workspacePath)) {
+      if (value.command === 'agent-skills') return { command: value.command, workspacePath: value.workspacePath }
+      if (value.command === 'trust-project-skills' && typeof value.trusted === 'boolean') {
+        return { command: value.command, workspacePath: value.workspacePath, trusted: value.trusted }
+      }
       if (value.command === 'list-sessions') {
         return { command: value.command, workspacePath: value.workspacePath }
       }

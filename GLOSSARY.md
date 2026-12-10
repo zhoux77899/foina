@@ -23,3 +23,15 @@ A unit of continuity that holds the interaction history across one or more agent
 ### Run
 
 An execution of the agent in response to a request within a session.
+
+### Tool call
+
+A model request for the Runtime to perform one action and return its outcome to the same Run.
+
+### Approval
+
+A user's decision to allow or decline one tool call with the displayed target and arguments.
+
+### Skill
+
+A named set of instructions that the user or model can load for a task. A skill directs the agent and grants no tool permissions.
