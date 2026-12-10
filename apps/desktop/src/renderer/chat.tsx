@@ -6,7 +6,7 @@ import { Textarea } from "./board-ui/textarea";
 import { ChatErrorCard } from "./chat-error-card";
 import { SendGlyph, StopGlyph } from "./icons";
 import type { Messages } from "./messages";
-import { ModelPicker } from "./model-picker";
+import { modelKey, ModelPicker } from "./model-picker";
 
 function applyUpdate(previous: ConversationSnapshot | null, event: ConversationUpdate): ConversationSnapshot | null {
   if (event.type === "snapshot") return event.snapshot;
@@ -59,7 +59,7 @@ export function Conversation({
   const [notice, setNotice] = useState<{ kind: "error" | "status"; message: string } | null>(null);
   const [offline, setOffline] = useState<"unavailable" | "legacy-runtime-active" | null>(null);
   const [reconnect, setReconnect] = useState(0);
-  const request = useRef<{ id: string; text: string; retryRunId?: string } | undefined>(undefined);
+  const request = useRef<{ id: string; text: string; retryRunId?: string; modelKey: string | null } | undefined>(undefined);
   const pending = useRef(false);
   const timeline = useRef<HTMLDivElement>(null);
   const composer = useRef<HTMLDivElement>(null);
@@ -152,8 +152,10 @@ export function Conversation({
     pending.current = true;
     setNotice(null);
     setSending(true);
-    if (!request.current || request.current.text !== prompt || request.current.retryRunId !== retry?.id) {
-      request.current = { id: crypto.randomUUID(), text: prompt, retryRunId: retry?.id };
+    const selectedModelKey = modelKey(selected);
+    if (!request.current || request.current.text !== prompt || request.current.retryRunId !== retry?.id
+      || request.current.modelKey !== selectedModelKey) {
+      request.current = { id: crypto.randomUUID(), text: prompt, retryRunId: retry?.id, modelKey: selectedModelKey };
     }
     try {
       const result = await window.foina.submitPrompt({

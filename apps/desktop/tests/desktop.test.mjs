@@ -12,7 +12,25 @@ import { createRuntimeFixture } from "./runtime-fixture.mjs";
 const desktopDirectory = fileURLToPath(new URL("../", import.meta.url));
 const mainEntry = fileURLToPath(new URL("../out/main/index.js", import.meta.url));
 
-async function createFixture(t) {
+function dropSubmitAcknowledgments(ipcMain, remaining) {
+  const handle = ipcMain.handle;
+  globalThis.foinaLostSubmitAcknowledgments = [];
+  ipcMain.handle = (channel, listener) => {
+    if (channel !== "desktop:submit-prompt") return handle.call(ipcMain, channel, listener);
+    ipcMain.handle = handle;
+    return handle.call(ipcMain, channel, async (event, input) => {
+      const result = await listener(event, input);
+      if (result.status === "accepted" && remaining > 0) {
+        remaining -= 1;
+        globalThis.foinaLostSubmitAcknowledgments.push(input.requestId);
+        throw new Error("Simulated lost submit acknowledgment");
+      }
+      return result;
+    });
+  };
+}
+
+async function createFixture(t, { lostSubmitAcknowledgments = 0 } = {}) {
   await access(mainEntry);
   const directory = await mkdtemp(join(tmpdir(), "foina-desktop-"));
   const runtime = createRuntimeFixture(join(directory, "runtime"));
@@ -56,8 +74,10 @@ async function createFixture(t) {
   await writeFile(
     entry,
     [
-      'const { app } = require("electron");',
+      'const { app, ipcMain } = require("electron");',
       `app.setPath("userData", ${JSON.stringify(userData)});`,
+      ...(lostSubmitAcknowledgments > 0
+        ? [`(${dropSubmitAcknowledgments.toString()})(ipcMain, ${lostSubmitAcknowledgments});`] : []),
       `require(${JSON.stringify(mainEntry)});`,
     ].join("\n"),
   );
@@ -250,6 +270,69 @@ async function createConversationProvider(t) {
     },
   };
 }
+
+test("reuses a draft request only when its model is unchanged after a lost submit acknowledgment", { timeout: 45_000 }, async (t) => {
+  const fixture = await createFixture(t, { lostSubmitAcknowledgments: 2 });
+  await writeFile(fixture.preferencesFile, JSON.stringify({ version: 1, languagePreference: "en", recentWorkspaces: [] }));
+  const provider = await createConversationProvider(t);
+  const { client, observer } = fixture.runtime;
+  await client.connect();
+  const configuration = await observer.modelCommand({ action: "save-provider", provider: {
+    label: "Local fixture", protocol: "openai-completions", baseUrl: provider.baseUrl, auth: "none",
+    models: [
+      { id: "deterministic-model", label: "Original model" },
+      { id: "alternate-model", label: "Alternate model" },
+    ],
+  } });
+  assert.equal(configuration.status, "configuration");
+
+  const { app, window } = await fixture.launch();
+  await respondToPicker(app, window.getByTestId("sidebar-open"), fixture.first);
+  const project = projectButton(window, fixture.first);
+  await project.hover();
+  await project.locator("..").getByTestId("new-session").click();
+  const draft = window.getByTestId("session-draft");
+  const prompt = draft.getByTestId("chat-prompt");
+  const modelPicker = draft.getByTestId("chat-model");
+  const send = draft.getByRole("button", { name: "Send", exact: true });
+  const submitError = draft.getByRole("alert").getByText("Foina could not send the message. Try again.");
+  const lost = () => app.evaluate(() => globalThis.foinaLostSubmitAcknowledgments);
+  const text = "Recover this draft";
+  await modelPicker.click();
+  await window.getByRole("option", { name: /^Original model.*Local fixture$/ }).click();
+  await prompt.fill(text);
+
+  await send.click();
+  await expect.poll(lost).toHaveLength(1);
+  await expect(submitError).toBeVisible();
+  await expect(prompt).toHaveValue(text);
+  const [originalSession] = await observer.listSessions(fixture.first);
+  const original = await observer.readConversation(originalSession.id);
+  assert.equal(original.runs.length, 1);
+  const [originalRun] = original.runs;
+  assert.equal(originalRun.model.modelId, "deterministic-model");
+
+  await send.click();
+  await expect.poll(lost).toEqual([originalRun.requestId, originalRun.requestId]);
+  await expect(submitError).toBeVisible();
+  await expect(prompt).toHaveValue(text);
+  assert.deepEqual((await observer.listSessions(fixture.first)).map(({ id }) => id), [originalSession.id]);
+  assert.equal((await observer.readConversation(originalSession.id)).runs.length, 1);
+
+  await modelPicker.click();
+  await window.getByRole("option", { name: /^Alternate model.*Local fixture$/ }).click();
+  await send.click();
+  await expect(draft).toHaveCount(0);
+  const sessions = await observer.listSessions(fixture.first);
+  assert.equal(sessions.length, 2);
+  const alternateSession = sessions.find(({ id }) => id !== originalSession.id);
+  const alternate = await observer.readConversation(alternateSession.id);
+  assert.equal(alternate.runs.length, 1);
+  const [alternateRun] = alternate.runs;
+  assert.notEqual(alternateRun.requestId, originalRun.requestId);
+  assert.equal(alternateRun.model.modelId, "alternate-model");
+  assert.equal(alternate.messages[0].text, text);
+});
 
 test("streams a desktop conversation, shares it with an independent observer, and cancels a Run", { timeout: 60_000 }, async (t) => {
   const fixture = await createFixture(t);
