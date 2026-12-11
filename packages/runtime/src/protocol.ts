@@ -3,11 +3,11 @@ import type { Socket } from 'node:net'
 import type { AgentActivity, AgentSkills, AgentToolOutput, ApprovalDecision, ApprovalResult } from './agent'
 import type {
   ConversationEvent, ConversationMessage, ModelCommand, ModelCommandResult, ModelConfiguration,
-  ModelFailure, ModelOption, ModelProtocol, ModelRef, Run, SubmitPrompt, SubmitResult,
+  ModelFailure, ModelOption, ModelProtocol, ModelRef, Run, RunEndReason, SubmitPrompt, SubmitResult,
 } from './conversation'
 
 export const protocolVersion = 1
-export const conversationProtocolVersion = 2
+export const conversationProtocolVersion = 3
 export const socketTimeout = 2_000
 const frameLimit = 8 * 1024 * 1024
 
@@ -46,7 +46,6 @@ export type Command =
   | { command: 'answer-agent-approval'; sessionId: string; activityId: string; decision: ApprovalDecision }
   | { command: 'agent-output'; sessionId: string; activityId: string }
   | { command: 'agent-skills'; workspacePath: string }
-  | { command: 'trust-project-skills'; workspacePath: string; trusted: boolean }
   | { command: 'set-session-model'; sessionId: string; model: ModelRef }
   | { command: 'model'; input: ModelCommand }
 
@@ -64,7 +63,7 @@ export function commandSocketTimeout(command: Command): number {
   if (command.command === 'observe-conversation') return 0
   if (command.command === 'model') return 45_000
   if (command.command === 'submit-prompt' || command.command === 'cancel-run'
-    || command.command === 'agent-skills' || command.command === 'trust-project-skills') return 10_000
+    || command.command === 'agent-skills') return 10_000
   return socketTimeout
 }
 
@@ -181,10 +180,16 @@ export function modelRef({ connectionId, modelId }: ModelRef): ModelRef {
   return { connectionId, modelId }
 }
 
+export function isRunEndReason(value: unknown): value is RunEndReason {
+  return value === 'blocked' || value === 'incomplete-response' || value === 'completion-unverified'
+}
+
 export function isRun(value: unknown): value is Run {
   return isRecord(value) && validText(value.id) && validText(value.requestId) && validText(value.userMessageId)
     && isModelRef(value.model) && ['running', 'completed', 'failed', 'canceled', 'interrupted'].includes(value.status as string)
-    && (value.failure === undefined || isModelFailure(value.failure))
+    && (value.endReason === undefined ? value.failure === undefined || isModelFailure(value.failure)
+      : value.failure === undefined && isRunEndReason(value.endReason)
+        && value.status === (value.endReason === 'blocked' ? 'completed' : 'failed'))
 }
 
 export function isConversationMessage(value: unknown): value is ConversationMessage {
@@ -207,7 +212,7 @@ export function isAgentToolOutput(value: unknown): value is AgentToolOutput {
 }
 
 export function isAgentSkills(value: unknown): value is AgentSkills {
-  return isRecord(value) && typeof value.projectTrusted === 'boolean' && Array.isArray(value.skills)
+  return isRecord(value) && Array.isArray(value.skills)
     && value.skills.every((skill: unknown) => isRecord(skill) && validText(skill.name)
       && validText(skill.description) && validText(skill.path) && (skill.source === 'personal' || skill.source === 'project'))
 }
@@ -235,6 +240,8 @@ export function isAgentActivity(value: unknown): value is AgentActivity {
     && ['running', 'completed', 'interrupted'].includes(value.status as string)
   return value.kind === 'tool' && isAgentTool(value.tool)
     && ['pending', 'running', 'succeeded', 'failed', 'denied', 'expired', 'interrupted'].includes(value.status as string)
+    && (value.approval === undefined || value.approval === 'user' || (value.approval === 'automatic'
+      && value.status !== 'pending' && value.status !== 'denied' && value.status !== 'expired'))
     && (value.failure === undefined || validText(value.failure))
     && (value.hasOutput === undefined || typeof value.hasOutput === 'boolean')
     && (value.exitCode === undefined || Number.isSafeInteger(value.exitCode))

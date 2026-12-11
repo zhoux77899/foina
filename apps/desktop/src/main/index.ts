@@ -237,11 +237,6 @@ async function start(): Promise<void> {
     requireAppWindow(event)
     return runtime.agentSkills(requireWorkspacePath(workspaceId))
   })
-  ipcMain.handle(desktopChannel.trustProjectSkills, (event, workspaceId: unknown, trusted: unknown) => {
-    requireAppWindow(event)
-    if (typeof trusted !== 'boolean') throw new Error('INVALID_PROJECT_TRUST')
-    return runtime.trustProjectSkills(requireWorkspacePath(workspaceId), trusted)
-  })
   ipcMain.handle(desktopChannel.setSessionModel, async (
     event, workspaceId: unknown, sessionId: unknown, model: ModelRef,
   ) => {

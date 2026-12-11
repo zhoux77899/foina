@@ -1,6 +1,6 @@
 import type { Session } from './protocol'
 import type { AgentActivity } from './agent'
-import type { AgentAssistantTurn, AgentModelOutput, AgentTurnInput } from './agent-model'
+import type { AgentModelOutput, AgentTurnInput, AgentTurnResult } from './agent-model'
 
 export type ModelProtocol = 'openai-completions' | 'openai-responses' | 'anthropic-messages' | 'google-generative-ai'
 
@@ -86,7 +86,7 @@ export interface ModelMessage {
 
 export interface RunModel {
   stream(messages: ModelMessage[], signal: AbortSignal): AsyncIterable<string>
-  turn?(input: AgentTurnInput, signal: AbortSignal, emit: (event: AgentModelOutput) => void): Promise<AgentAssistantTurn>
+  turn(input: AgentTurnInput, signal: AbortSignal, emit: (event: AgentModelOutput) => void): Promise<AgentTurnResult>
 }
 
 export interface ModelService {
@@ -97,6 +97,7 @@ export interface ModelService {
 }
 
 export type RunStatus = 'running' | 'completed' | 'failed' | 'canceled' | 'interrupted'
+export type RunEndReason = 'blocked' | 'incomplete-response' | 'completion-unverified'
 
 export interface Run {
   id: string
@@ -105,6 +106,7 @@ export interface Run {
   model: ModelRef
   status: RunStatus
   failure?: ModelFailure
+  endReason?: RunEndReason
 }
 
 export interface ConversationMessage extends ModelMessage {

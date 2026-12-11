@@ -17,6 +17,7 @@ export interface AgentMessages {
   exitCode: (code: number) => string;
   approve: string;
   approved: string;
+  automatic: string;
   deny: string;
   approvalFailed: string;
   changes: string;
@@ -31,9 +32,6 @@ export interface AgentMessages {
   noSkills: string;
   projectSkills: string;
   personalSkills: string;
-  trustProjectSkills: string;
-  revokeProjectTrust: string;
-  projectTrustExplanation: string;
   retry: string;
 }
 
@@ -62,12 +60,12 @@ export const agentCatalog: Record<AppLanguage, AgentMessages> = {
     lineRange: (start, end) => start === undefined ? `Through line ${end}`
       : end === undefined ? `From line ${start}` : `Lines ${start}–${end}`,
     commandShell: (shell) => `Shell: ${shell}`, exitCode: (code) => `Exit code ${code}`,
-    approve: "Approve once", approved: "Approved once", deny: "Deny", approvalFailed: "Could not send your decision. Try again.",
+    approve: "Approve once", approved: "Approved once", automatic: "Automatic", deny: "Deny",
+    approvalFailed: "Could not send your decision. Try again.",
     changes: "Proposed changes", output: "Output", outputLoading: "Loading output…",
     outputFailed: "Could not load the saved output.", outputEmpty: "No text output.", outputTruncated: "Output truncated.",
     skills: "Skills", skillsLoading: "Loading skills…", skillsUnavailable: "Could not load skills.", noSkills: "No skills available.",
-    projectSkills: "Project skills", personalSkills: "Personal skills", trustProjectSkills: "Trust project skills",
-    revokeProjectTrust: "Stop trusting project skills", projectTrustExplanation: "Project skills can provide instructions to the model.",
+    projectSkills: "Project skills", personalSkills: "Personal skills",
     retry: "Try again",
   },
   "zh-Hans": {
@@ -92,12 +90,12 @@ export const agentCatalog: Record<AppLanguage, AgentMessages> = {
     lineRange: (start, end) => start === undefined ? `读到第 ${end} 行`
       : end === undefined ? `从第 ${start} 行开始` : `第 ${start}–${end} 行`,
     commandShell: (shell) => `Shell：${shell}`, exitCode: (code) => `退出码 ${code}`,
-    approve: "仅批准一次", approved: "已批准一次", deny: "拒绝", approvalFailed: "无法提交你的决定，请重试。",
+    approve: "仅批准一次", approved: "已批准一次", automatic: "自动执行", deny: "拒绝",
+    approvalFailed: "无法提交你的决定，请重试。",
     changes: "拟议变更", output: "输出", outputLoading: "正在加载输出…",
     outputFailed: "无法加载已保存的输出。", outputEmpty: "没有文本输出。", outputTruncated: "输出已截断。",
     skills: "技能", skillsLoading: "正在加载技能…", skillsUnavailable: "无法加载技能。", noSkills: "没有可用技能。",
-    projectSkills: "项目技能", personalSkills: "个人技能", trustProjectSkills: "信任项目技能",
-    revokeProjectTrust: "取消对项目技能的信任", projectTrustExplanation: "项目技能可以向模型提供指令。",
+    projectSkills: "项目技能", personalSkills: "个人技能",
     retry: "重试",
   },
 };

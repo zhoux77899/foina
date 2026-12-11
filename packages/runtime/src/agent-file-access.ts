@@ -17,12 +17,12 @@ export interface TargetState {
 
 const invalidWindowsName = /[<>:"|?*]|[. ]$|^(?:CON|PRN|AUX|NUL|(?:COM|LPT)[1-9¹²³])(?:\.|$)/i
 
-function outside(root: string, target: string): boolean {
+export function containsPath(root: string, target: string): boolean {
   const rel = relative(root, target)
-  return isAbsolute(rel) || rel === '..' || rel.startsWith(`..${sep}`)
+  return !isAbsolute(rel) && rel !== '..' && !rel.startsWith(`..${sep}`)
 }
 
-export function agentFileTarget(workspacePath: string, input: string): AgentFileTarget {
+export function agentFileTarget(workspacePath: string, input: string, projectRoot = workspacePath): AgentFileTarget {
   const windows = process.platform === 'win32'
   const hasDrive = /^[a-z]:/i.test(input)
   const absolute = isAbsolute(input)
@@ -35,9 +35,9 @@ export function agentFileTarget(workspacePath: string, input: string): AgentFile
     throw new AgentToolError('invalid-target')
   }
   const path = resolve(workspacePath, input)
-  const external = outside(workspacePath, path)
-  if (external && !absolute) throw new AgentToolError('invalid-target')
-  return { path, external, root: external ? parse(path).root : workspacePath }
+  if (!absolute && !containsPath(workspacePath, path)) throw new AgentToolError('invalid-target')
+  const external = !containsPath(projectRoot, path)
+  return { path, external, root: external ? parse(path).root : projectRoot }
 }
 
 export function sameNode(previous: BigIntStats, current: BigIntStats): boolean {
@@ -76,7 +76,7 @@ export async function inspectTarget(target: AgentFileTarget, kind: 'file' | 'dir
     }
     const existingPath = node ? target.path : dirname(target.path)
     const resolved = await realpath(existingPath)
-    if (relative(existingPath, resolved) || outside(target.root, resolved)) {
+    if (relative(existingPath, resolved) || !containsPath(target.root, resolved)) {
       throw new AgentToolError('invalid-target')
     }
     return { node, parent, root }

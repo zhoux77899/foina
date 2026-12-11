@@ -223,10 +223,10 @@ export function Conversation({
         <ol className="conversation-messages" data-testid="conversation-messages">
           {messageList.map((message) => {
             const run = message.role === "assistant" ? runsById.get(message.runId) : undefined;
-            const finalStatus = run && lastAssistantMessage.get(run.id) === message.id ? run.status : undefined;
             const activities = activitiesByMessage.get(message.id);
-            const runEnd = finalStatus === "failed" || finalStatus === "interrupted" || finalStatus === "canceled"
-              ? <RunEnd status={finalStatus} run={run} latest={latest} messages={messages} /> : null;
+            const runEnd = run && lastAssistantMessage.get(run.id) === message.id
+              && (run.endReason || run.status === "failed" || run.status === "interrupted" || run.status === "canceled")
+              ? <RunEnd run={run} announce={run.id === latest?.id} messages={messages} /> : null;
             return (
               <Fragment key={message.id}>
                 {(message.text || (runEnd && !activities)) && (
@@ -312,18 +312,18 @@ export function Conversation({
   );
 }
 
-function RunEnd({ status, run, latest, messages }: {
-  status: "failed" | "interrupted" | "canceled";
-  run: Run | undefined;
-  latest: Run | undefined;
+function RunEnd({ run, announce, messages }: {
+  run: Run;
+  announce: boolean;
   messages: Messages;
 }) {
-  return status === "canceled" ? (
-    <p className="conversation-feedback" role={run?.id === latest?.id ? "status" : undefined}>
-      {messages.runStatus.canceled}
-    </p>
-  ) : (
-    <ChatErrorCard message={messages.runStatus[status]} announce={run?.id === latest?.id}
-      detail={run?.failure ? messages.modelFailures[run.failure] : undefined} />
-  );
+  const { status, endReason, failure } = run;
+  if (status === "canceled" || endReason === "blocked") {
+    return <p className="conversation-feedback" role={announce ? "status" : undefined}>
+      {endReason === "blocked" ? messages.runEndReason.blocked : messages.runStatus.canceled}
+    </p>;
+  }
+  if (status !== "failed" && status !== "interrupted") return null;
+  return <ChatErrorCard message={endReason ? messages.runEndReason[endReason] : messages.runStatus[status]}
+    announce={announce} detail={failure ? messages.modelFailures[failure] : undefined} />;
 }

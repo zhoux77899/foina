@@ -514,8 +514,6 @@ svg { display: block; }
 .chat-skill .board-button-label { display: grid; min-inline-size: 0; justify-items: start; text-align: start; }
 .chat-skill span { overflow-wrap: anywhere; white-space: normal; }
 .chat-skill .board-button-label > span { color: var(--muted); }
-.chat-project-trust { display: grid; gap: var(--space-4); justify-items: start; }
-.chat-project-trust button[aria-disabled="true"] { opacity: .54; }
 
 .composer {
   grid-area: 2 / 1;

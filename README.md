@@ -21,15 +21,19 @@ bun run dev
 
 Choose **Add project** in the sidebar and pick a folder. Select a project to browse its chats, or choose **New chat** beside the project name. The first message saves the chat and starts generating a reply and title. Use **Stop** to end the current reply and keep the text already shown.
 
-On your next launch, expand a saved project and select a chat to reopen it with its history and model selection. New chats start with the most recently used model. You can change the model before sending your next message. A later request can include earlier messages and approved tool results in its context, including when you switch providers.
+On your next launch, expand a saved project and select a chat to reopen it with its history and model selection. New chats start with the most recently used model. You can change the model before sending your next message. A later request can include earlier messages and recorded tool results in its context, including when you switch providers.
 
 ### Work with the agent
 
-The agent can ask to read a text file, list or search a directory, edit a text file, or run a shell command. The chat shows each request in order. Review the target and scope, the proposed edit, or the command and working directory. Choose **Approve once** or **Deny**. An explicit absolute path can target a file or directory outside the project. The agent receives each result and can continue in the same reply.
+Foina reads, lists, searches, and edits within the Git project automatically. When there is no Git repository, the folder you opened defines the project. Relative paths start from that folder. An absolute path can reach other parts of the repository. Native reads, listing, and search also run automatically under `~/.agents` and `~/.foina`. Other external access, access to private Runtime data, and all shell commands require approval. Review the target or command in the chat and choose **Approve once** or **Deny**.
+
+The agent can keep working in the same Run to check results and repair failures. Before finishing, Foina asks the selected model to review the response and available evidence. The review can request more work, confirm completion, or confirm that the agent needs your input. If the agent is blocked, reply in the same chat to continue in a new Run.
 
 On Windows, a command runs in PowerShell. On macOS and Linux, it runs in the system `sh`. Approved commands run noninteractively with your operating system account's file and network access. **Stop** cancels the current Run and stops a running command. Force-killing the Runtime or explicitly detaching a process from the shell can leave an already running process alive. The chat retains completed results and can expand captured output and provider-supplied thinking summaries. Reopening the app shows saved activity without executing it again.
 
-Use the skills control in the composer or type `$skill-name` to start a request with an installed [Agent Skill](https://agentskills.io/specification). Foina discovers personal skills in `~/.agents/skills` and project skills in `.agents/skills` after you trust that project in the skills control. The model can also select an available skill. Each file, search, edit, or command requested by a skill uses the same approval flow.
+Foina loads project instructions from the Git root to the folder you opened. In each directory it uses the first available instruction file in the order `AGENTS.override.md`, `AGENTS.md`, `CLAUDE.md`. Instructions closer to the folder take precedence. At the start of each Run, Foina sends the applicable instructions to the selected model along with information about the workspace and available tools.
+
+Use the skills control in the composer or type `$skill-name` to start a request with an installed [Agent Skill](https://agentskills.io/specification). Foina discovers personal skills in `~/.agents/skills` and project skills in `.agents/skills` along the same path as project instructions. Project skills take precedence over personal skills with the same name. The model can load an available skill as needed. Its tool calls follow the same Runtime permissions as other calls.
 
 ### Connect a model
 
@@ -58,7 +62,7 @@ For just the build step, run `bun run build`. To try the native folder picker, l
 
 ## Architecture
 
-The local Foina Runtime owns Session storage and stays running after the desktop closes. The desktop and planned CLI use the same Foina application interface for Sessions and Runs. The Runtime drives the agent loop and uses a Foina adapter backed by Pi's `pi-ai` for model access. [Local Runtime and Session storage](docs/adr/0001-local-runtime-and-session-storage.md) · [Conversation and Run persistence](docs/adr/0002-persist-conversations-in-sqlite.md) · [Agent tool execution](docs/adr/0003-own-agent-tool-execution-in-the-runtime.md) · [Pi upstream](https://github.com/earendil-works/pi)
+The local Foina Runtime owns Session storage and stays running after the desktop closes. The desktop and planned CLI use the same Foina application interface for Sessions and Runs. The Runtime drives the agent loop and uses a Foina adapter backed by Pi's `pi-ai` for model access. [Local Runtime and Session storage](docs/adr/0001-local-runtime-and-session-storage.md) · [Conversation and Run persistence](docs/adr/0002-persist-conversations-in-sqlite.md) · [Agent tool execution](docs/adr/0003-own-agent-tool-execution-in-the-runtime.md) · [Run review and project scope](docs/adr/0004-review-run-completion-and-use-project-scope.md) · [Pi upstream](https://github.com/earendil-works/pi)
 
 ## Contributing
 

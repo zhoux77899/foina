@@ -19,6 +19,10 @@ export interface AgentAssistantTurn {
   providerReplay?: { key: string; json: string }
 }
 
+export interface AgentTurnResult extends AgentAssistantTurn {
+  stopReason: 'stop' | 'tool-use' | 'truncated'
+}
+
 export type AgentModelMessage =
   | { role: 'user'; text: string }
   | AgentAssistantTurn

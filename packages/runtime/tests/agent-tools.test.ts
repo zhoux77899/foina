@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { discoverAgentSkills, prepareAgentTool, type AgentToolName } from '../src/agent-tools'
+import { resolveProjectContext } from '../src/project-context'
 
 const directories: string[] = []
 const signal = new AbortController().signal
@@ -162,7 +163,7 @@ test('preserves command quoting, starts on execution, and reports a nonzero exit
   expect(output.exitCode).toBe(7)
   expect(output.text.trim()).toBe('A & B')
   expect(await readFile(marker, 'utf8')).toBe('A & B')
-})
+}, 15_000)
 
 test('stops a running command on cancellation', async () => {
   const { workspace, tool } = await fixture()
@@ -190,7 +191,7 @@ test('stops a running command on cancellation', async () => {
   await expect(readFile(join(workspace, 'late.txt'))).rejects.toMatchObject({ code: 'ENOENT' })
 }, 15_000)
 
-test('discovers trusted project skill metadata and loads its instructions without running a script', async () => {
+test('discovers project skill metadata and loads its instructions without running a script', async () => {
   const { workspace, outside } = await fixture()
   const name = 'foina-tool-test-skill'
   const directory = join(workspace, '.agents', 'skills', name)
@@ -198,8 +199,8 @@ test('discovers trusted project skill metadata and loads its instructions withou
   const path = join(directory, 'SKILL.md')
   const text = `---\nname: ${name}\ndescription: >-\n  Help with the fixture\n  workflow.\n---\nRun the script example.ps1.\n`
   await writeFile(path, text)
-  expect((await discoverAgentSkills(workspace, false)).find((skill) => skill.name === name)).toBeUndefined()
-  const catalog = await discoverAgentSkills(workspace, true)
+  const context = await resolveProjectContext(workspace, [])
+  const catalog = await discoverAgentSkills(context)
   expect(catalog.find((skill) => skill.name === name)).toEqual({
     name, description: 'Help with the fixture workflow.', path, source: 'project',
   })
@@ -212,14 +213,15 @@ test('discovers trusted project skill metadata and loads its instructions withou
   ])).rejects.toMatchObject({ code: 'unknown-skill' })
 })
 
-test.skipIf(!directoryLinksAvailable)('does not transfer project skill trust to a replacement link', async () => {
+test.skipIf(!directoryLinksAvailable)('does not load skills from a link replacing the workspace', async () => {
   const { workspace, outside } = await fixture()
   const name = 'foina-replacement-skill'
   const directory = join(outside, '.agents', 'skills', name)
   await mkdir(directory, { recursive: true })
   await writeFile(join(directory, 'SKILL.md'), `---\nname: ${name}\ndescription: An outside skill.\n---\n`)
+  const context = await resolveProjectContext(workspace, [])
   await rename(workspace, join(outside, 'original-workspace'))
   await symlink(outside, workspace, process.platform === 'win32' ? 'junction' : 'dir')
-  const catalog = await discoverAgentSkills(workspace, true)
+  const catalog = await discoverAgentSkills(context)
   expect(catalog.find((skill) => skill.name === name)).toBeUndefined()
 })

@@ -7,6 +7,7 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { _electron, expect } from "@playwright/test";
 import electronPath from "electron";
+import { isCompletionReview, originalRequest } from "./provider-requests.mjs";
 import { createRuntimeFixture } from "./runtime-fixture.mjs";
 
 const desktopDirectory = fileURLToPath(new URL("../", import.meta.url));
@@ -182,7 +183,7 @@ async function expectTheme(app, window, preference) {
   }
 }
 
-async function createConversationProvider(t) {
+async function createConversationProvider(t, externalReadme = "README.md") {
   const pending = new Map();
   const requests = [];
   const credential = "foina-fixture-credential-marker";
@@ -223,13 +224,17 @@ async function createConversationProvider(t) {
       for await (const data of request) buffers.push(data);
       const { messages } = JSON.parse(Buffer.concat(buffers).toString("utf8"));
       requests.push(messages);
-      const prompt = messages.at(-1).content;
+      const prompt = originalRequest(messages.at(-1).content);
       if (prompt === "Try the repaired connection" && request.headers.authorization !== `Bearer ${credential}`) {
         response.writeHead(401).end(credential);
         return;
       }
       const reply = startReply(response);
-      if (prompt.startsWith("Write a short title")) {
+      if (isCompletionReview(messages)) {
+        const review = JSON.parse(messages.at(-1).content);
+        reply.delta(JSON.stringify({ decision: review.request === "Check the blocked case" ? "blocked" : "finish" }));
+        reply.finish();
+      } else if (prompt.startsWith("Write a short title")) {
         pending.set("title", reply);
       } else if (prompt === "Remember the word cedar") {
         reply.delta("I remember");
@@ -245,12 +250,19 @@ async function createConversationProvider(t) {
       } else if (prompt === "Try the repaired connection") {
         reply.delta("Connection restored.");
         reply.finish();
-      } else if (prompt === "Read the project README" || prompt === "Request the README again") {
+      } else if (prompt === "Read the external README" || prompt === "Request the external README again") {
         reply.delta("I will request the README.");
-        reply.callRead("README.md");
+        reply.callRead(externalReadme);
         reply.finish("tool_calls");
+      } else if (prompt === "Read the project note") {
+        reply.callRead("note.txt");
+        reply.finish("tool_calls");
+      } else if (prompt === "Check the blocked case") {
+        reply.delta("I found a missing setting. Please tell me its value so I can continue.");
+        reply.finish();
       } else if (messages.at(-1).role === "tool") {
-        reply.delta(prompt.includes("immutable-read-marker") ? "I received the README." : "The request was denied.");
+        reply.delta(prompt.includes("immutable-read-marker") ? "I received the README."
+          : prompt.includes("project-note-marker") ? "I received the note." : "The request was denied.");
         reply.finish();
       } else {
         reply.delta("Unexpected prompt");
@@ -524,7 +536,8 @@ test("streams a desktop conversation, shares it with an independent observer, an
   await expect(timeline.getByRole("listitem")).toHaveCount(6);
   await expect(timeline.getByText("Retained partial reply", { exact: true })).toBeVisible();
   await expect(prompt).toBeEnabled();
-  assert.equal(fake.requests.length, 4);
+  assert.equal(fake.requests.filter((messages) => !isCompletionReview(messages)).length, 4);
+  assert.equal(fake.requests.filter(isCompletionReview).length, 2);
 
   await prompt.fill("Try the repaired connection");
   await send.click();
@@ -589,17 +602,18 @@ test("streams a desktop conversation, shares it with an independent observer, an
   assert.equal(rows.filter(({ type }) => type === "message").at(-1).message.text, "Connection restored.");
 });
 
-test("answers tool approvals with the keyboard, reopens saved output, and controls project skill trust", { timeout: 60_000 }, async (t) => {
+test("discovers project skills and distinguishes approvals, automatic tools, and blocked Runs", { timeout: 60_000 }, async (t) => {
   const fixture = await createFixture(t);
   await writeFile(fixture.preferencesFile, JSON.stringify({ version: 1, languagePreference: "en", recentWorkspaces: [] }));
-  const readme = join(fixture.first, "README.md");
+  const readme = join(fixture.second, "README.md");
   const skillDirectory = join(fixture.first, ".agents", "skills", "foina-desktop-fixture");
   const original = "# Notes\n\nimmutable-read-marker <strong>plain source</strong>\n";
   await writeFile(readme, original);
+  await writeFile(join(fixture.first, "note.txt"), "project-note-marker\n");
   await mkdir(skillDirectory, { recursive: true });
   await writeFile(join(skillDirectory, "SKILL.md"),
     "---\nname: foina-desktop-fixture\ndescription: Use the test skill.\n---\nThe test instructions.\n");
-  const fake = await createConversationProvider(t);
+  const fake = await createConversationProvider(t, readme);
   const { client, observer } = fixture.runtime;
   await client.connect();
   await observer.modelCommand({ action: "save-provider", provider: {
@@ -616,23 +630,14 @@ test("answers tool approvals with the keyboard, reopens saved output, and contro
   const skills = window.getByRole("button", { name: "Skills", exact: true });
   const projectSkill = window.getByRole("button", { name: /^\$foina-desktop-fixture/ });
   await skills.press("Enter");
-  await expect(window.getByRole("button", { name: "Trust project skills" })).toBeVisible();
-  await expect(projectSkill).toHaveCount(0);
-  await window.getByRole("button", { name: "Trust project skills" }).press("Enter");
   await expect(projectSkill).toBeVisible();
   await projectSkill.press("Enter");
   await expect(prompt).toHaveValue("$foina-desktop-fixture ");
   await expect(prompt).toBeFocused();
-  await skills.press("Enter");
-  const revoke = window.getByRole("button", { name: "Stop trusting project skills" });
-  await expect(revoke).toBeEnabled();
-  await revoke.press("Enter");
-  await expect(projectSkill).toHaveCount(0);
-  await window.keyboard.press("Escape");
   const tools = window.getByTestId("chat-tool-activity");
   const first = tools.first();
   const sendPrompt = process.platform === "darwin" ? "Meta+Enter" : "Control+Enter";
-  await prompt.fill("Read the project README");
+  await prompt.fill("Read the external README");
   await prompt.press(sendPrompt);
   await expect(first).toHaveAttribute("data-status", "pending");
   await expect(first).toContainText("Read file");
@@ -647,11 +652,12 @@ test("answers tool approvals with the keyboard, reopens saved output, and contro
   await expect(approve).toBeFocused();
   await window.keyboard.press("Enter");
   await expect(first).toHaveAttribute("data-status", "succeeded");
+  await expect(first.getByRole("status")).toContainText("Approved once");
   await expect(window.getByText("I received the README.", { exact: true })).toBeVisible();
   await expect(first.locator("pre")).toHaveCount(0);
   await writeFile(readme, "Changed after approval.\n");
 
-  await prompt.fill("Request the README again");
+  await prompt.fill("Request the external README again");
   await prompt.press(sendPrompt);
   await expect(tools).toHaveCount(2);
   await expect(tools.last()).toHaveAttribute("data-status", "pending");
@@ -661,6 +667,21 @@ test("answers tool approvals with the keyboard, reopens saved output, and contro
   await expect(tools.last()).toHaveAttribute("data-status", "denied");
   await expect(window.getByText("The request was denied.", { exact: true })).toBeVisible();
   await expect(tools.last().getByRole("button", { name: "Output" })).toHaveCount(0);
+
+  const send = window.getByRole("button", { name: "Send", exact: true });
+  await expect(send).toBeVisible();
+  await prompt.fill("Read the project note");
+  await prompt.press(sendPrompt);
+  await expect(tools).toHaveCount(3);
+  await expect(tools.last()).toHaveAttribute("data-status", "succeeded");
+  await expect(tools.last().getByRole("status")).toHaveText("Automatic · Completed");
+  await expect(window.getByText("I received the note.", { exact: true })).toBeVisible();
+  await expect(send).toBeVisible();
+
+  await prompt.fill("Check the blocked case");
+  await prompt.press(sendPrompt);
+  await expect(window.getByText("Your input is needed to continue.", { exact: true })).toBeVisible();
+  await expect(window.getByRole("button", { name: "Try again", exact: true })).toHaveCount(0);
 
   await fixture.close();
   await fixture.runtime.stop();
@@ -824,7 +845,7 @@ test("restores saved projects, language, and theme behind an isolated preload", 
       "agentOutput", "agentSkills", "answerAgentApproval", "cancelRun", "copySessionId", "exportConversation", "getState", "listSessions",
       "modelCommand", "onConversation", "openSession", "openWorkspace", "pickWorkspace",
       "platform", "setLanguagePreference", "setSessionModel", "setThemePreference",
-      "startObservation", "stopObservation", "submitPrompt", "trustProjectSkills",
+      "startObservation", "stopObservation", "submitPrompt",
     ],
   });
 

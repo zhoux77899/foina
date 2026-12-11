@@ -40,7 +40,6 @@ export interface RuntimeClient {
   answerAgentApproval(sessionId: string, activityId: string, decision: ApprovalDecision): Promise<ApprovalResult>
   agentOutput(sessionId: string, activityId: string): Promise<AgentToolOutput | null>
   agentSkills(workspacePath: string): Promise<AgentSkills>
-  trustProjectSkills(workspacePath: string, trusted: boolean): Promise<AgentSkills>
   setSessionModel(sessionId: string, model: ModelRef): Promise<void>
   modelCommand(command: ModelCommand): Promise<ModelCommandResult>
 }
@@ -306,11 +305,6 @@ export function createRuntimeClient({
     },
     async agentSkills(workspacePath) {
       const result = await request(await connect(), { command: 'agent-skills', workspacePath })
-      if (!isAgentSkills(result)) throw new RuntimeError('incompatible')
-      return result
-    },
-    async trustProjectSkills(workspacePath, trusted) {
-      const result = await request(await connect(), { command: 'trust-project-skills', workspacePath, trusted })
       if (!isAgentSkills(result)) throw new RuntimeError('incompatible')
       return result
     },

@@ -41,14 +41,12 @@ export function ChatSkills({ workspaceId, messages, disabled, onSelect }: {
   const portal = useRef<HTMLDivElement>(null);
   const selected = useRef(false);
 
-  async function load(trusted?: boolean) {
+  async function load() {
     if (loading) return;
     setLoading(true);
     setError(false);
     try {
-      setCatalog(trusted === undefined
-        ? await window.foina.agentSkills(workspaceId)
-        : await window.foina.trustProjectSkills(workspaceId, trusted));
+      setCatalog(await window.foina.agentSkills(workspaceId));
     } catch {
       setError(true);
     } finally {
@@ -85,12 +83,6 @@ export function ChatSkills({ workspaceId, messages, disabled, onSelect }: {
                 <SkillsList label={messages.projectSkills} onSelect={select}
                   skills={catalog.skills.filter(({ source }) => source === "project")} />
                 {!catalog.skills.length && !loading && <p className="activity-meta">{messages.noSkills}</p>}
-                <div className="chat-project-trust">
-                  {!catalog.projectTrusted && <p className="activity-meta">{messages.projectTrustExplanation}</p>}
-                  <Button className="action" aria-disabled={loading} onClick={() => void load(!catalog.projectTrusted)}>
-                    {catalog.projectTrusted ? messages.revokeProjectTrust : messages.trustProjectSkills}
-                  </Button>
-                </div>
               </>
             )}
             {loading && <p className="activity-meta" role="status">{messages.skillsLoading}</p>}

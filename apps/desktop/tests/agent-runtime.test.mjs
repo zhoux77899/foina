@@ -5,6 +5,7 @@ import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { isCompletionReview, originalRequest } from './provider-requests.mjs';
 import { createRuntimeFixture } from './runtime-fixture.mjs';
 
 async function providerFor(handle) {
@@ -14,6 +15,7 @@ async function providerFor(handle) {
     for await (const chunk of request) chunks.push(chunk);
     const payload = JSON.parse(Buffer.concat(chunks).toString());
     requests.push(payload);
+    const requestIndex = requests.length;
     const answer = await handle(payload.messages);
     const frame = (delta, finish_reason = null) => `data: ${JSON.stringify({
       id: 'agent-fixture', model: 'agent-fixture', object: 'chat.completion.chunk', created: 1,
@@ -22,7 +24,7 @@ async function providerFor(handle) {
     const reply = typeof answer === 'string'
       ? frame({ role: 'assistant', content: answer }) + frame({}, 'stop')
       : frame({ role: 'assistant', tool_calls: answer.map(([name, args], index) => ({
-        index, id: `call_foina_${index}`, type: 'function', function: { name, arguments: JSON.stringify(args) },
+        index, id: `call_foina_${requestIndex}_${index}`, type: 'function', function: { name, arguments: JSON.stringify(args) },
       })) }) + frame({}, 'tool_calls');
     response.writeHead(200, { 'content-type': 'text/event-stream' });
     response.end(`${reply}data: [DONE]\n\n`);
@@ -77,7 +79,8 @@ test('runs approved tools in order and restores their results without executing 
   const edited = 'approved edited fixture\n';
   const commandMarker = join(workspacePath, 'command-marker.txt');
   await writeFile(note, original);
-  await writeFile(join(workspacePath, 'private.txt'), 'denied content marker');
+  const privateFile = join(outsidePath, 'private.txt');
+  await writeFile(privateFile, 'denied content marker');
   await writeFile(join(workspacePath, '.agents', 'skills', 'review-fixture', 'SKILL.md'),
     '---\nname: review-fixture\ndescription: Fixture skill for a workspace review.\n---\nSKILL INSTRUCTIONS MARKER\n');
 
@@ -86,15 +89,17 @@ test('runs approved tools in order and restores their results without executing 
     : "printf 'executed\\n' >> command-marker.txt; printf 'command stdout marker\\n'";
   const provider = await providerFor((messages) => {
     const last = messages.at(-1);
+    if (isCompletionReview(messages)) return '{"decision":"finish"}';
     if (last.role === 'tool') return 'Finished all approvals.';
-    if (last.content.startsWith('Write a short title')) return 'Agent approvals';
-    if (last.content === 'Leave a pending approval') return [['read_file', { path: 'private.txt' }]];
-    if (last.content === 'Reuse prior results') {
+    const prompt = originalRequest(last.content);
+    if (prompt.startsWith('Write a short title')) return 'Agent approvals';
+    if (prompt === 'Leave a pending approval') return [['read_file', { path: privateFile }]];
+    if (prompt === 'Reuse prior results') {
       return messages.some(({ role, content }) => role === 'tool' && content === original)
         ? 'Recovered the approved original.' : 'The approved original is absent.';
     }
     return [
-      ['read_file', { path: 'private.txt' }],
+      ['read_file', { path: privateFile }],
       ['read_file', { path: note }],
       ['edit_file', { path: note, oldText: original, newText: edited }],
       ['run_command', { command }],
@@ -117,10 +122,7 @@ test('runs approved tools in order and restores their results without executing 
     models: [{ id: 'agent-fixture', label: 'Agent fixture' }],
   } });
   assert.equal(configuration.status, 'configuration');
-  assert.equal((await client.agentSkills(workspacePath)).skills.some(({ name }) => name === 'review-fixture'), false);
-  const trusted = await observer.trustProjectSkills(workspacePath, true);
-  assert.equal(trusted.projectTrusted, true);
-  assert.ok(trusted.skills.some(({ name }) => name === 'review-fixture'));
+  assert.ok((await client.agentSkills(workspacePath)).skills.some(({ name }) => name === 'review-fixture'));
   const opened = await client.submitPrompt({ workspacePath, requestId: 'agent-tools', text: 'Run the fixture tools', model: {
     connectionId: configuration.configuration.connections[0].id, modelId: 'agent-fixture',
   } });
@@ -178,4 +180,114 @@ test('runs approved tools in order and restores their results without executing 
   const followUp = await client.submitPrompt({ sessionId, requestId: 'use-history', text: 'Reuse prior results' });
   assert.equal((await terminal(observer, sessionId, t.signal, followUp.run.id)).status, 'completed');
   assert.equal((await observer.readConversation(sessionId)).messages.at(-1).text, 'Recovered the approved original.');
+});
+
+test('keeps working after four completion reviews and verifies a repaired project in one Run', { timeout: 45_000 }, async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'foina-review-runtime-'));
+  const runtime = createRuntimeFixture(join(directory, 'runtime'));
+  const project = join(directory, 'project');
+  await mkdir(project);
+  const workspacePath = await realpath(project);
+  const stateFile = join(workspacePath, 'state.txt');
+  const ruleFile = join(workspacePath, 'AGENTS.md');
+  await writeFile(stateFile, 'original');
+  await writeFile(ruleFile, 'Use the verification check. FIRST_RULE_MARKER');
+
+  const command = process.platform === 'win32'
+    ? "if ((Get-Content -Raw -LiteralPath state.txt) -eq 'fixed') { Write-Output 'check passed' } else { Write-Output 'check failed'; exit 7 }"
+    : "if [ \"$(cat state.txt)\" = fixed ]; then printf 'check passed\\n'; else printf 'check failed\\n'; exit 7; fi";
+  const request = 'Update the state and verify it';
+  const blockedRequest = 'Use the missing setting';
+  const handoff = 'I checked for the setting and found it missing. Please tell me its value before I continue.';
+  const replies = [
+    'Ready to finish before doing any work.',
+    [['read_file', { path: 'state.txt' }]],
+    [['edit_file', { path: 'state.txt', oldText: 'original', newText: 'broken' }]],
+    [['run_command', { command }]],
+    'The check failed. I could stop here.',
+    'I found the invalid state.',
+    'I have identified how to repair it.',
+    [['edit_file', { path: 'state.txt', oldText: 'broken', newText: 'fixed' }]],
+    [['run_command', { command }]],
+    'I repaired the state and the check passed.',
+  ];
+  let turn = 0;
+  let reviewCount = 0;
+  const provider = await providerFor((messages) => {
+    const last = messages.at(-1).content;
+    if (isCompletionReview(messages)) {
+      const review = JSON.parse(last);
+      if (review.request === blockedRequest) return '{"decision":"blocked"}';
+      if (review.request === request && ++reviewCount <= 4) {
+        return JSON.stringify({ decision: 'continue', feedback: `PRIVATE_REVIEW_MARKER ${reviewCount}` });
+      }
+      return '{"decision":"finish"}';
+    }
+    const prompt = originalRequest(last);
+    if (prompt === blockedRequest) return handoff;
+    return replies[turn++] ?? 'Unexpected work request.';
+  });
+  t.after(async () => {
+    try {
+      await runtime.stop();
+    } finally {
+      await provider.close();
+      await rm(directory, { recursive: true, force: true, maxRetries: 5 });
+    }
+  });
+
+  const { client, observer } = runtime;
+  const configuration = await client.modelCommand({ action: 'save-provider', provider: {
+    label: 'Review fixture', protocol: 'openai-completions', baseUrl: provider.url, auth: 'none',
+    models: [{ id: 'agent-fixture', label: 'Agent fixture' }],
+  } });
+  assert.equal(configuration.status, 'configuration');
+  const model = { connectionId: configuration.configuration.connections[0].id, modelId: 'agent-fixture' };
+  const { id: sessionId } = await client.createSession(workspacePath, 'Completion review');
+  const opened = await client.submitPrompt({ sessionId, requestId: 'review-and-repair', text: request, model });
+  assert.equal(opened.status, 'accepted');
+  const initialCheck = await pending(observer, sessionId, t.signal, 'run_command');
+  assert.equal(await readFile(stateFile, 'utf8'), 'broken');
+  assert.equal(await observer.agentOutput(sessionId, initialCheck.id), null);
+  assert.deepEqual(await client.answerAgentApproval(sessionId, initialCheck.id, 'approve'), { status: 'accepted' });
+  const finalCheck = await pending(client, sessionId, t.signal, 'run_command');
+  assert.notEqual(finalCheck.id, initialCheck.id);
+  assert.equal(await readFile(stateFile, 'utf8'), 'fixed');
+  assert.equal(await observer.agentOutput(sessionId, finalCheck.id), null);
+  assert.deepEqual(await observer.answerAgentApproval(sessionId, finalCheck.id, 'approve'), { status: 'accepted' });
+
+  assert.equal((await terminal(observer, sessionId, t.signal, opened.run.id)).status, 'completed');
+  const snapshot = await observer.readConversation(sessionId);
+  assert.deepEqual(snapshot.runs.map(({ id, status }) => [id, status]), [[opened.run.id, 'completed']]);
+  assert.deepEqual(snapshot.messages.filter(({ role }) => role === 'user').map(({ text }) => text), [request]);
+  assert.equal(snapshot.messages.at(-1).text, 'I repaired the state and the check passed.');
+  assert.deepEqual(snapshot.activities.map(({ approval, status }) => [approval, status]), [
+    ['automatic', 'succeeded'], ['automatic', 'succeeded'], ['user', 'failed'],
+    ['automatic', 'succeeded'], ['user', 'succeeded'],
+  ]);
+  assert.equal((await observer.agentOutput(sessionId, initialCheck.id)).exitCode, 7);
+  assert.match((await observer.agentOutput(sessionId, finalCheck.id)).text, /check passed/);
+  assert.equal(JSON.stringify(snapshot).includes('PRIVATE_REVIEW_MARKER'), false);
+  const checks = provider.requests.filter(({ messages }) => isCompletionReview(messages));
+  assert.equal(checks.length, 5);
+  assert.ok(checks.every(({ tools }) => tools === undefined));
+  const workRequests = provider.requests.filter(({ messages }) => !isCompletionReview(messages));
+  assert.equal(workRequests.length, replies.length);
+  assert.ok(workRequests.every(({ messages }) => JSON.stringify(messages).split('FIRST_RULE_MARKER').length === 2));
+
+  await writeFile(ruleFile, 'Use the latest instructions. SECOND_RULE_MARKER');
+  const blocked = await observer.submitPrompt({ sessionId, requestId: 'blocked', text: blockedRequest });
+  assert.equal(blocked.status, 'accepted');
+  const end = await terminal(client, sessionId, t.signal, blocked.run.id);
+  assert.equal(end.status, 'completed');
+  assert.equal(end.endReason, 'blocked');
+  assert.equal(end.failure, undefined);
+  const latestWork = provider.requests.filter(({ messages }) => !isCompletionReview(messages)).at(-1);
+  assert.match(JSON.stringify(latestWork.messages), /SECOND_RULE_MARKER/);
+  assert.doesNotMatch(JSON.stringify(latestWork.messages), /FIRST_RULE_MARKER|PRIVATE_REVIEW_MARKER/);
+  await runtime.stop();
+  await client.connect();
+  const restored = await observer.readConversation(sessionId);
+  assert.equal(restored.runs.at(-1).endReason, 'blocked');
+  assert.equal(restored.messages.at(-1).text, handoff);
 });

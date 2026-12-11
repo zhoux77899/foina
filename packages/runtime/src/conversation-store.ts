@@ -2,13 +2,14 @@ import { randomUUID } from 'node:crypto'
 import type { AgentActivity, AgentToolOutput } from './agent'
 import type { AgentModelMessage } from './agent-model'
 import type {
-  ConversationEvent, ConversationMessage, ConversationSnapshot, ModelFailure, ModelMessage, ModelRef,
-  Run, RunStatus, SubmitPrompt, SubmitResult,
+  ConversationEvent, ConversationMessage, ConversationSnapshot, ModelFailure, ModelRef,
+  Run, RunEndReason, RunStatus, SubmitPrompt, SubmitResult,
 } from './conversation'
-import { isConversationMessage, RuntimeError, type Session } from './protocol'
+import { isConversationMessage, isRunEndReason, RuntimeError, type Session } from './protocol'
 import type { openSessionStore } from './sessions'
 
 type SessionStore = ReturnType<typeof openSessionStore>
+type StoredRunReason = ModelFailure | RunEndReason | null
 type RunRow = {
   id: string
   requestId: string
@@ -18,7 +19,7 @@ type RunRow = {
   connectionId: string
   modelId: string
   status: RunStatus
-  failure: ModelFailure | null
+  failure: StoredRunReason
   retryOf: string | null
   createdSession: number
 }
@@ -33,7 +34,7 @@ function runFromRow(row: RunRow): Run {
   const { id, requestId, userMessageId, connectionId, modelId, status, failure } = row
   return {
     id, requestId, userMessageId, model: { connectionId, modelId }, status,
-    ...(failure === null ? {} : { failure }),
+    ...(isRunEndReason(failure) ? { endReason: failure } : failure === null ? {} : { failure }),
   }
 }
 
@@ -133,9 +134,6 @@ export function openConversationStore(sessions: SessionStore) {
     INSERT INTO agent_transcripts (run_id, messages) VALUES (?, ?)
     ON CONFLICT (run_id) DO UPDATE SET messages = excluded.messages
   `)
-  const isProjectTrusted = database.prepare('SELECT 1 FROM trusted_agent_projects WHERE workspace_path = ?')
-  const trustProject = database.prepare('INSERT OR IGNORE INTO trusted_agent_projects (workspace_path) VALUES (?)')
-  const distrustProject = database.prepare('DELETE FROM trusted_agent_projects WHERE workspace_path = ?')
   const readState = database.prepare(`
     SELECT sequence, connection_id AS connectionId, model_id AS modelId FROM conversations WHERE session_id = ?
   `)
@@ -146,12 +144,6 @@ export function openConversationStore(sessions: SessionStore) {
   const storeModel = database.prepare(`
     INSERT INTO conversations (session_id, connection_id, model_id) VALUES (?, ?, ?)
     ON CONFLICT (session_id) DO UPDATE SET connection_id = excluded.connection_id, model_id = excluded.model_id
-  `)
-  const completedHistory = database.prepare(`
-    SELECT user.text AS prompt, assistant.text AS answer
-    FROM runs JOIN messages AS user ON user.id = runs.user_message_id
-              JOIN messages AS assistant ON assistant.id = runs.assistant_message_id
-    WHERE runs.session_id = ? AND runs.status = 'completed' ORDER BY runs.rowid
   `)
   const priorAgentRuns = database.prepare(`
     SELECT runs.id, runs.status, user.text AS prompt,
@@ -208,8 +200,11 @@ export function openConversationStore(sessions: SessionStore) {
     return { sequence: nextSequence(sessionId), type: 'activity', activity }
   }
 
-  function finalize(row: RunRow, status: Exclude<RunStatus, 'running'>, failure: ModelFailure | null): ConversationEvent[] {
+  function finalize(row: RunRow, status: Exclude<RunStatus, 'running'>, failure: StoredRunReason,
+    transcript?: readonly AgentModelMessage[],
+  ): ConversationEvent[] {
     compactMessage(row.assistantMessageId)
+    if (transcript) writeTranscript.run(row.id, JSON.stringify(transcript))
     const events: ConversationEvent[] = []
     for (const item of runActivities.all(row.id)) {
       const activity = JSON.parse(item.activity as string) as AgentActivity
@@ -302,15 +297,6 @@ export function openConversationStore(sessions: SessionStore) {
         runs: (listRuns.all(id) as RunRow[]).map(runFromRow),
       }
     },
-    history(sessionId: string, userMessageId: string): ModelMessage[] {
-      const pairs = completedHistory.all(sessionId) as { prompt: string; answer: string }[]
-      const history = pairs.flatMap<ModelMessage>(({ prompt, answer }) => [
-        { role: 'user', text: prompt }, { role: 'assistant', text: answer },
-      ])
-      const message = messageById(userMessageId)
-      history.push({ role: 'user', text: message.text })
-      return history
-    },
     agentHistory(sessionId: string, userMessageId: string): AgentModelMessage[] {
       const groups: AgentModelMessage[][] = []
       let bytes = 0
@@ -326,7 +312,7 @@ export function openConversationStore(sessions: SessionStore) {
             const { text } = JSON.parse(entry.output as string) as AgentToolOutput
             const activity = JSON.parse(entry.activity as string) as AgentActivity
             if (activity.kind === 'tool' && !recorded.has(activity.id)) transcript.push({
-              role: 'assistant', calls: [], text: `Previously approved ${activity.tool.action} result:\n${text}`,
+              role: 'assistant', calls: [], text: `Recorded ${activity.tool.action} result:\n${text}`,
             })
           }
         }
@@ -363,11 +349,6 @@ export function openConversationStore(sessions: SessionStore) {
       const row = findOutput.get(sessionId, activityId)
       return row?.output ? JSON.parse(row.output as string) as AgentToolOutput : null
     },
-    projectTrusted: (workspacePath: string) => Boolean(isProjectTrusted.get(workspacePath)),
-    setProjectTrust(workspacePath: string, trusted: boolean): void {
-      if (trusted) trustProject.run(workspacePath)
-      else distrustProject.run(workspacePath)
-    },
     append(sessionId: string, runId: string, assistantId: string, text: string): ConversationEvent | undefined {
       if (activeRun.get(sessionId)?.id !== runId) return undefined
       return transaction(() => {
@@ -376,10 +357,12 @@ export function openConversationStore(sessions: SessionStore) {
         return { sequence, type: 'text', messageId: assistantId, text }
       })
     },
-    finish(sessionId: string, runId: string, status: Exclude<RunStatus, 'running'>, failure: ModelFailure | null = null) {
+    finish(sessionId: string, runId: string, status: Exclude<RunStatus, 'running'>, failure: StoredRunReason = null,
+      transcript?: readonly AgentModelMessage[],
+    ) {
       const row = findRun.get(runId) as RunRow | undefined
       if (!row || row.sessionId !== sessionId || row.status !== 'running') return undefined
-      return transaction(() => finalize(row, status, failure))
+      return transaction(() => finalize(row, status, failure, transcript))
     },
     title(sessionId: string, title: string): ConversationEvent {
       return transaction(() => {

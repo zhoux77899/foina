@@ -1,5 +1,7 @@
 # Own agent tool execution in the Runtime
 
+The project scope and Approval policy are updated by the [Run review and project scope decision](0004-review-run-completion-and-use-project-scope.md).
+
 Foina's first desktop Agent release expands the original README approval to local text reads, directory listing, content search, file edits, and shell commands. A model proposes calls through the Pi model adapter. The Foina Runtime owns their order, approval, execution, and results. A client can respond to a pending call through the shared application interface.
 
 Each approval applies to one displayed call. The Runtime prepares its arguments before approval and verifies the target again at execution. Explicit absolute paths can target files and directories outside the workspace. Links must not escape an approved scope. An approved edit applies the displayed replacement only if the expected previous content still matches. Shell commands run with the operating system permissions of the signed-in user. The command and working directory form the approval request, since a shell can access resources beyond its working directory.

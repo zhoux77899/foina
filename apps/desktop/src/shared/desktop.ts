@@ -65,7 +65,6 @@ export interface DesktopBridge {
   answerAgentApproval(workspaceId: string, sessionId: string, activityId: string, decision: ApprovalDecision): Promise<ApprovalResult>
   agentOutput(workspaceId: string, sessionId: string, activityId: string): Promise<AgentToolOutput | null>
   agentSkills(workspaceId: string): Promise<AgentSkills>
-  trustProjectSkills(workspaceId: string, trusted: boolean): Promise<AgentSkills>
   setSessionModel(workspaceId: string, sessionId: string, model: ModelRef): Promise<void>
   modelCommand(command: ModelCommand): Promise<DesktopModelResult>
   exportConversation(workspaceId: string, sessionId: string): Promise<'saved' | 'canceled' | 'failed'>
@@ -94,7 +93,6 @@ export const desktopChannel = {
   answerAgentApproval: 'desktop:answer-agent-approval',
   agentOutput: 'desktop:agent-output',
   agentSkills: 'desktop:agent-skills',
-  trustProjectSkills: 'desktop:trust-project-skills',
   setSessionModel: 'desktop:set-session-model',
   modelCommand: 'desktop:model-command',
   exportConversation: 'desktop:export-conversation',

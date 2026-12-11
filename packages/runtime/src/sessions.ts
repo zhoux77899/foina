@@ -46,9 +46,6 @@ export function readCommand(value: unknown): Command {
     }
     if (validText(value.workspacePath) && isAbsolute(value.workspacePath)) {
       if (value.command === 'agent-skills') return { command: value.command, workspacePath: value.workspacePath }
-      if (value.command === 'trust-project-skills' && typeof value.trusted === 'boolean') {
-        return { command: value.command, workspacePath: value.workspacePath, trusted: value.trusted }
-      }
       if (value.command === 'list-sessions') {
         return { command: value.command, workspacePath: value.workspacePath }
       }

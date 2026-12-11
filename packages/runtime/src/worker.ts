@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { once } from 'node:events'
 import { createServer, type Socket } from 'node:net'
 import {
-  defaultConfigurationDirectory, defaultRuntimeDirectory, existingLegacyRuntimeDirectory, migrateLegacySessions,
+  defaultConfigurationDirectory, defaultRuntimeDirectory, existingLegacyRuntimeDirectory, legacyRuntimeDirectory, migrateLegacySessions,
   publishDiscovery, requirePrivateDirectory, reserveEndpoint,
 } from './discovery'
 import type { ConversationEvent, ModelService } from './conversation'
@@ -130,9 +130,6 @@ async function handleConnection(
         case 'agent-skills':
           await peer.send(successResult(await runs.skills(command.workspacePath)))
           break
-        case 'trust-project-skills':
-          await peer.send(successResult(await runs.setProjectTrust(command.workspacePath, command.trusted)))
-          break
         case 'set-session-model':
           runs.setModel(command.sessionId, command.model)
           await peer.send(successResult(null))
@@ -172,7 +169,9 @@ async function runRuntime(directory: string): Promise<void> {
         const models = createModelService(directory, {
           configurationDirectory: defaultDirectory ? defaultConfigurationDirectory() : directory,
         })
-        const runs = createRunService(openConversationStore(sessions), models)
+        const privateDirectories = [directory, defaultRuntimeDirectory(), legacyRuntimeDirectory()]
+          .filter((path): path is string => path !== undefined)
+        const runs = createRunService(openConversationStore(sessions), models, { privateDirectories })
         const identity = { id: randomUUID(), pid: process.pid }
         const token = newSecret()
         const connections = new Set<Socket>()

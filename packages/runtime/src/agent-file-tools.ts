@@ -20,10 +20,11 @@ function textLines(text: string): string[] {
 
 export async function readAgentFile(
   target: AgentFileTarget, state: TargetState, startLine: number | undefined, endLine: number | undefined, signal: AbortSignal,
+  allowHardLinks = target.external,
 ): Promise<AgentToolOutput> {
   const ranged = startLine !== undefined || endLine !== undefined
   const { text, partial } = await readAgentText(target, state, ranged ? maxRangedFileBytes : maxToolOutputBytes, {
-    signal, allowPrefix: ranged,
+    signal, allowPrefix: ranged, allowHardLinks,
   })
   if (!ranged) return { text }
   const lines = textLines(text)
@@ -62,10 +63,13 @@ function entryLabel(entry: Dirent): string {
   return entry.isDirectory() ? `${label}/` : label
 }
 
-export async function listAgentDirectory(target: AgentFileTarget, state: TargetState, signal: AbortSignal): Promise<AgentToolOutput> {
+export async function listAgentDirectory(
+  target: AgentFileTarget, state: TargetState, signal: AbortSignal, skipPath?: (path: string) => boolean,
+): Promise<AgentToolOutput> {
   const entries: string[] = []
   let truncated = false
   for await (const entry of listEntries(target, state, signal)) {
+    if (skipPath?.(childTarget(target, entry.name).path)) continue
     if (entries.length === maxListEntries) {
       truncated = true
       break
@@ -78,6 +82,7 @@ export async function listAgentDirectory(target: AgentFileTarget, state: TargetS
 
 export async function searchAgentFiles(
   root: AgentFileTarget, state: TargetState, query: string, caseSensitive: boolean, signal: AbortSignal,
+  skipPath?: (path: string) => boolean,
 ): Promise<AgentToolOutput> {
   const entries = [{ target: root, state }]
   const normalize = (text: string) => caseSensitive ? text : text.toLowerCase()
@@ -97,6 +102,7 @@ export async function searchAgentFiles(
         if (++visited > maxSearchEntries) return result(true)
         if (entry.isSymbolicLink() || (!entry.isDirectory() && !entry.isFile())) continue
         const target = childTarget(directory.target, entry.name)
+        if (skipPath?.(target.path)) continue
         try {
           if (entry.isDirectory()) {
             const state = await inspectTarget(target, 'directory')

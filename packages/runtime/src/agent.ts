@@ -12,6 +12,7 @@ export type AgentToolActivity = ActivityPosition & {
   kind: 'tool'
   tool: AgentToolDetails | { action: 'invalid'; name: string }
   status: 'pending' | 'running' | 'succeeded' | 'failed' | 'denied' | 'expired' | 'interrupted'
+  approval?: 'automatic' | 'user'
   failure?: AgentToolFailure
   hasOutput?: boolean
   exitCode?: number
@@ -27,4 +28,4 @@ export type AgentThinkingActivity = ActivityPosition & {
 export type AgentActivity = AgentToolActivity | AgentThinkingActivity
 export type ApprovalDecision = 'approve' | 'deny'
 export type ApprovalResult = { status: 'accepted' | 'stale' }
-export type AgentSkills = { projectTrusted: boolean; skills: AgentSkill[] }
+export type AgentSkills = { skills: AgentSkill[] }

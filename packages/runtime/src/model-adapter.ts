@@ -11,7 +11,7 @@ import { GOOGLE_MODELS } from '@earendil-works/pi-ai/providers/google.models'
 import { OPENAI_MODELS } from '@earendil-works/pi-ai/providers/openai.models'
 import { OPENAI_CODEX_MODELS } from '@earendil-works/pi-ai/providers/openai-codex.models'
 import { normalizeContext } from '@earendil-works/pi-ai/utils/transcript'
-import type { AgentAssistantTurn, AgentModelMessage, AgentModelOutput, AgentToolCall, AgentTurnInput } from './agent-model'
+import type { AgentAssistantTurn, AgentModelMessage, AgentModelOutput, AgentToolCall, AgentTurnInput, AgentTurnResult } from './agent-model'
 import { ModelError, type ModelFailure, type ModelMessage, type ModelOption, type ModelProtocol, type RunModel } from './conversation'
 
 const chatGptBaseUrl = 'https://api.openai.com/v1'
@@ -94,7 +94,8 @@ function providerReplay(turn: AgentAssistantTurn): ReplayContent | undefined {
 
 function makeAgentContext(target: Target, key: string, { messages, tools, systemPrompt }: AgentTurnInput): TranscriptContext {
   return normalizeContext({
-    systemPrompt, tools: [...tools], messages: messages.map((message): Message => agentMessage(target, key, message)),
+    systemPrompt, ...(tools.length && { tools: [...tools] }),
+    messages: messages.map((message): Message => agentMessage(target, key, message)),
   })
 }
 
@@ -123,17 +124,16 @@ function containsCredential(json: string, credential?: string) {
   return !!credential && json.includes(JSON.stringify(credential).slice(1, -1))
 }
 
-function completedTurn(message: AssistantMessage, text: string, key: string, credential?: string): AgentAssistantTurn {
+function completedTurn(message: AssistantMessage, text: string, key: string, credential?: string): AgentTurnResult {
+  if (message.stopReason === 'length') return { role: 'assistant', text, calls: [], stopReason: 'truncated' }
+  if (message.stopReason !== 'stop' && message.stopReason !== 'toolUse') throw new ModelError('provider-unavailable')
+  const stopReason = message.stopReason === 'toolUse' ? 'tool-use' : 'stop'
   const calls: AgentToolCall[] = []
   const ids = new Set<string>()
-  let incompleteCall = false
   for (const item of message.content) {
     if (item.type !== 'toolCall') continue
-    if (message.stopReason !== 'toolUse') {
-      incompleteCall = true
-      continue
-    }
-    if (!item.id || !item.name || ids.has(item.id) || containsCredential(JSON.stringify([item.id, item.name]), credential)) {
+    if (stopReason !== 'tool-use' || !item.id || !item.name
+      || ids.has(item.id) || containsCredential(JSON.stringify([item.id, item.name]), credential)) {
       throw new ModelError('provider-unavailable')
     }
     ids.add(item.id)
@@ -141,13 +141,13 @@ function completedTurn(message: AssistantMessage, text: string, key: string, cre
     const invalid = item.argumentsError !== undefined || argumentsContainCredential
     calls.push({ id: item.id, name: item.name, arguments: argumentsContainCredential ? {} : item.arguments, ...(invalid && { invalid }) })
   }
+  if (stopReason === 'tool-use' && !calls.length) throw new ModelError('provider-unavailable')
 
   const { api, provider, model, content } = message
   const json = JSON.stringify({ api, provider, model, content })
   const textEcho = credential && content.filter((block) => block.type === 'text').map((block) => block.text).join('').includes(credential)
-  const canReplay = !incompleteCall && Buffer.byteLength(json) <= maxReplayBytes
-    && !textEcho && !containsCredential(json, credential)
-  return { role: 'assistant', text, calls, ...(canReplay && { providerReplay: { key, json } }) }
+  const canReplay = Buffer.byteLength(json) <= maxReplayBytes && !textEcho && !containsCredential(json, credential)
+  return { role: 'assistant', text, calls, stopReason, ...(canReplay && { providerReplay: { key, json } }) }
 }
 
 function publicThinking(target: Target, event: AssistantMessageEvent): string | undefined {
@@ -188,7 +188,7 @@ function redactCredential(text: string, secret: string): { visible: string; pend
   return { visible: visible + text.slice(cursor), pending: '' }
 }
 
-function captureTarget(target: Target, apiKey?: string, authenticationFailure?: ModelFailure, connection = target.provider): Required<RunModel> {
+function captureTarget(target: Target, apiKey?: string, authenticationFailure?: ModelFailure, connection = target.provider): RunModel {
   const origin = new URL(target.baseUrl).origin
   const agentTarget = reasoningTarget(target, authenticationFailure === 'sign-in-required')
   const replayKey = JSON.stringify([target.api, target.provider, target.id, target.baseUrl, connection])

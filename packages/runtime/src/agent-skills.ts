@@ -1,9 +1,9 @@
-import { homedir } from 'node:os'
-import { opendir, realpath } from 'node:fs/promises'
+import { opendir } from 'node:fs/promises'
 import { join, relative } from 'node:path'
 import { parseDocument } from 'yaml'
-import { agentFileTarget, inspectTarget, readAgentText } from './agent-file-access'
+import { agentFileTarget, inspectTarget, readAgentText, verifyTarget } from './agent-file-access'
 import { AgentToolError, maxToolOutputBytes } from './agent-tool-result'
+import { isPrivatePath, verifyProjectContext, type ProjectContext } from './project-context'
 
 export interface AgentSkill {
   name: string
@@ -24,51 +24,76 @@ function skillMetadata(text: string): Pick<AgentSkill, 'name' | 'description'> |
   return { name, description: description.trim() }
 }
 
-async function skillsAt(directory: string, source: AgentSkill['source']): Promise<AgentSkill[]> {
+function skillLocations(context: ProjectContext, source: AgentSkill['source']) {
+  if (source === 'personal') {
+    return context.personalAgentsRoot ? [{ directory: context.personalAgentsRoot, scope: context.personalAgentsRoot, path: 'skills' }] : []
+  }
+  return context.hierarchy.map((directory) => ({ directory, scope: context.projectRoot, path: join('.agents', 'skills') }))
+}
+
+async function skillsAt(
+  context: ProjectContext, source: AgentSkill['source'],
+  { directory, scope, path }: ReturnType<typeof skillLocations>[number], signal?: AbortSignal,
+): Promise<AgentSkill[]> {
   const skills: AgentSkill[] = []
+  const root = agentFileTarget(directory, path, scope)
+  if (isPrivatePath(context, root.path)) return skills
   try {
-    const scope = await realpath(directory)
-    if (source === 'project' && relative(directory, scope)) return []
-    const root = agentFileTarget(scope, '.agents/skills')
-    if (!(await inspectTarget(root, 'directory')).node) return []
+    if (source === 'project') await verifyProjectContext(context, signal)
+    const state = await inspectTarget(root, 'directory')
+    if (!state.node) return []
     const entries = await opendir(root.path)
-    let checked = 0
-    for await (const entry of entries) {
-      if (++checked > 200) break
-      if (!entry.isDirectory() || entry.isSymbolicLink()) continue
-      try {
-        const target = agentFileTarget(scope, join('.agents', 'skills', entry.name, 'SKILL.md'))
-        const state = await inspectTarget(target, 'file')
-        if (!state.node) continue
-        const { text } = await readAgentText(target, state, maxToolOutputBytes)
-        const metadata = skillMetadata(text)
-        if (metadata && metadata.name === entry.name) skills.push({ ...metadata, path: target.path, source })
-      } catch {
-        // An unreadable, oversized, or invalid manifest is not discoverable.
+    try {
+      await verifyTarget(root, 'directory', state)
+      for (let checked = 0; checked < 200; checked += 1) {
+        signal?.throwIfAborted()
+        const entry = await entries.read()
+        if (!entry) break
+        if (!entry.isDirectory() || entry.isSymbolicLink()) continue
+        try {
+          const target = agentFileTarget(directory, join(path, entry.name, 'SKILL.md'), scope)
+          if (isPrivatePath(context, target.path)) continue
+          const state = await inspectTarget(target, 'file')
+          if (!state.node) continue
+          const { text } = await readAgentText(target, state, maxToolOutputBytes, { signal, allowHardLinks: false })
+          const metadata = skillMetadata(text)
+          if (metadata && metadata.name === entry.name) skills.push({ ...metadata, path: target.path, source })
+        } catch {
+          signal?.throwIfAborted()
+          // An unreadable, oversized, or invalid manifest is not discoverable.
+        }
       }
+      await verifyTarget(root, 'directory', state)
+      if (source === 'project') await verifyProjectContext(context, signal)
+    } finally {
+      await entries.close()
     }
   } catch {
+    signal?.throwIfAborted()
     // The skills directory is optional.
+    return []
   }
   return skills
 }
 
-export async function discoverAgentSkills(workspacePath: string, trustProject: boolean): Promise<AgentSkill[]> {
-  const [personal, project] = await Promise.all([
-    skillsAt(homedir(), 'personal'),
-    trustProject ? skillsAt(workspacePath, 'project') : [],
-  ])
-  const catalog = new Map([...personal, ...project].map((skill) => [skill.name, skill]))
+export async function discoverAgentSkills(context: ProjectContext, signal?: AbortSignal): Promise<AgentSkill[]> {
+  signal?.throwIfAborted()
+  const catalogs = await Promise.all((['personal', 'project'] as const).flatMap((source) =>
+    skillLocations(context, source).map((location) => skillsAt(context, source, location, signal))))
+  const catalog = new Map(catalogs.flat().map((skill) => [skill.name, skill]))
   return [...catalog.values()].sort((left, right) => left.name.localeCompare(right.name))
 }
 
-export async function prepareAgentSkill(skill: AgentSkill, workspacePath: string) {
-  const scope = skill.source === 'project' ? workspacePath : await realpath(homedir())
-  const target = agentFileTarget(scope, join('.agents', 'skills', skill.name, 'SKILL.md'))
-  if (relative(target.path, skill.path)) throw new AgentToolError('unknown-skill')
+export async function prepareAgentSkill(skill: AgentSkill, context: ProjectContext) {
+  const target = skillLocations(context, skill.source)
+    .map(({ directory, scope, path }) => agentFileTarget(directory, join(path, skill.name, 'SKILL.md'), scope))
+    .find(({ path }) => !relative(path, skill.path))
+  if (!target || isPrivatePath(context, target.path)) throw new AgentToolError('unknown-skill')
+  if (skill.source === 'project') await verifyProjectContext(context)
   const state = await inspectTarget(target, 'file')
   if (!state.node) throw new AgentToolError('unknown-skill')
   return async (signal: AbortSignal) => {
+    if (skill.source === 'project') await verifyProjectContext(context, signal)
     const { text } = await readAgentText(target, state, maxToolOutputBytes, { signal, allowHardLinks: false })
     if (skillMetadata(text)?.name !== skill.name) throw new AgentToolError('unknown-skill')
     return { text }

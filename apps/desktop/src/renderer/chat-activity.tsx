@@ -47,7 +47,7 @@ function ToolActivity({ activity, messages, workspaceId, workspacePath, sessionI
   const approvalFocus = useRef<HTMLButtonElement | null>(null);
   const statusText = useRef<HTMLSpanElement>(null);
   const [output, setOutput] = useState<AgentToolOutput | "loading" | "error" | null>(null);
-  const { id, tool, status, failure } = activity;
+  const { id, tool, status, failure, approval } = activity;
   const pending = status === "pending";
 
   useLayoutEffect(() => {
@@ -85,7 +85,7 @@ function ToolActivity({ activity, messages, workspaceId, workspacePath, sessionI
   const target = tool.action === "invalid" ? tool.name : tool.path;
   const edited = tool.action === "edit_file";
   const title = edited && tool.mode === "create" ? messages.createFile : messages.actions[tool.action];
-  const approved = tool.action !== "invalid" && tool.action !== "use_skill"
+  const approved = approval !== "automatic" && tool.action !== "invalid" && tool.action !== "use_skill"
     && !pending && status !== "denied" && status !== "expired";
   return (
     <li className="chat-activity" data-status={status} data-testid="chat-tool-activity">
@@ -93,7 +93,7 @@ function ToolActivity({ activity, messages, workspaceId, workspacePath, sessionI
         <div className="activity-heading">
           <h2 id={titleId}>{title}</h2>
           <span className="activity-status" ref={statusText} tabIndex={-1} role="status">
-            {approved && `${messages.approved} · `}
+            {approval === "automatic" ? `${messages.automatic} · ` : approved && `${messages.approved} · `}
             {messages.toolStatus[status]}
           </span>
         </div>
