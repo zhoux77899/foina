@@ -93,9 +93,6 @@ export function openConversationStore(sessions: SessionStore) {
       run_id TEXT PRIMARY KEY REFERENCES runs (id),
       messages TEXT NOT NULL
     ) STRICT;
-    CREATE TABLE IF NOT EXISTS trusted_agent_projects (
-      workspace_path TEXT PRIMARY KEY
-    ) STRICT;
   `)
 
   const runColumns = `id, request_id AS requestId, session_id AS sessionId,
