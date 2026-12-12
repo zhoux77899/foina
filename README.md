@@ -27,7 +27,11 @@ On your next launch, expand a saved project and select a chat to reopen it with 
 
 Foina reads, lists, searches, and edits within the Git project automatically. When there is no Git repository, the folder you opened defines the project. Relative paths start from that folder. An absolute path can reach other parts of the repository. Native reads, listing, and search also run automatically under `~/.agents` and `~/.foina`. Other external access, access to private Runtime data, and all shell commands require approval. Review the target or command in the chat and choose **Approve once** or **Deny**.
 
-The agent can keep working in the same Run to check results and repair failures. Before finishing, Foina asks the selected model to review the response and available evidence. The review can request more work, confirm completion, or confirm that the agent needs your input. If the agent is blocked, reply in the same chat to continue in a new Run.
+The agent can find paths by glob and search file contents by literal text or regular expression. For example, in this repository, ask it to find `**/*.test.ts` under `packages/runtime/tests` and show lines matching `^test\(`. These searches include hidden files and normally follow `.gitignore`. You can ask to include ignored files. To edit part of a file, the agent supplies the exact text to replace and its replacement. Foina checks that the original text occurs exactly once and rejects the edit if it detects a change to the file.
+
+When the agent needs your input, it can pause the Run and show up to four questions together. Choose an option, write your own answer, or select **Skip** for each question. Some questions allow multiple choices. Choose **Submit answers** to continue the same Run. Answers grant no tool permissions.
+
+Before finishing, Foina asks the selected model to review the response and available evidence. The review can request more work, confirm completion, or confirm that the agent still needs your input. If the Run ends with a request for input, reply in the same chat to continue in a new Run.
 
 On Windows, a command runs in PowerShell. On macOS and Linux, it runs in the system `sh`. Approved commands run noninteractively with your operating system account's file and network access. **Stop** cancels the current Run and stops a running command. Force-killing the Runtime or explicitly detaching a process from the shell can leave an already running process alive. The chat retains completed results and can expand captured output and provider-supplied thinking summaries. Reopening the app shows saved activity without executing it again.
 
@@ -47,7 +51,9 @@ On Windows the Runtime stores its database and protected credentials in `%LOCALA
 
 On Windows, the first launch after upgrade copies the existing Session database from `%LOCALAPPDATA%\Foina Runtime` to the new location. If the older Runtime is still running, use the Command line column in Task Manager's Details view to find the process whose `runtime.js --directory` argument points to the old directory. Stop that process, then retry. The older database remains available as a backup.
 
-If the app reports an earlier Runtime is still running after upgrading, stop the process with the `runtime.js --directory` argument for your current Runtime directory and retry. The new Runtime opens the existing Session database and expires pending approvals from interrupted Runs.
+Reopening a chat while the Runtime is still running restores pending questions and approvals. Stopping the Run or restarting the Runtime expires pending requests. Submitted answers remain in the chat.
+
+If the app reports an earlier Runtime is still running after upgrading, stop the process with the `runtime.js --directory` argument for your current Runtime directory and retry. The new Runtime opens the existing Session database.
 
 ## Verify the desktop app
 
@@ -62,7 +68,7 @@ For just the build step, run `bun run build`. To try the native folder picker, l
 
 ## Architecture
 
-The local Foina Runtime owns Session storage and stays running after the desktop closes. The desktop and planned CLI use the same Foina application interface for Sessions and Runs. The Runtime drives the agent loop and uses a Foina adapter backed by Pi's `pi-ai` for model access. [Local Runtime and Session storage](docs/adr/0001-local-runtime-and-session-storage.md) · [Conversation and Run persistence](docs/adr/0002-persist-conversations-in-sqlite.md) · [Agent tool execution](docs/adr/0003-own-agent-tool-execution-in-the-runtime.md) · [Run review and project scope](docs/adr/0004-review-run-completion-and-use-project-scope.md) · [Pi upstream](https://github.com/earendil-works/pi)
+The local Foina Runtime owns Session storage and stays running after the desktop closes. The desktop and planned CLI use the same Foina application interface for Sessions and Runs. The Runtime drives the agent loop and uses a Foina adapter backed by Pi's `pi-ai` for model access. [Local Runtime and Session storage](docs/adr/0001-local-runtime-and-session-storage.md) · [Conversation and Run persistence](docs/adr/0002-persist-conversations-in-sqlite.md) · [Agent tool execution](docs/adr/0003-own-agent-tool-execution-in-the-runtime.md) · [Run review and project scope](docs/adr/0004-review-run-completion-and-use-project-scope.md) · [File tools and questions during a Run](docs/adr/0005-extend-file-tools-and-ask-questions-during-a-run.md) · [Pi upstream](https://github.com/earendil-works/pi)
 
 ## Contributing
 

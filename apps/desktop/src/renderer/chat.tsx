@@ -204,12 +204,12 @@ export function Conversation({
     if (activities) activities.push(activity);
     else activitiesByMessage.set(activity.afterMessageId, [activity]);
   }
-  const pendingApproval = liveActivities.find((activity) => activity.runId === active?.id
-    && activity.kind === "tool" && activity.status === "pending");
+  const pending = liveActivities.find((activity) => activity.runId === active?.id && activity.status === "pending");
   const latestUser = messageList.find((message) => message.id === latest?.userMessageId);
   const canRetry = latest && latest.status !== "completed" && latest.status !== "running";
   const composerStatus = notice?.kind === "status" ? notice.message
-    : pendingApproval ? messages.agent.waitingForApproval : active && !notice ? messages.runStatus.running : null;
+    : pending?.kind === "question" ? messages.agent.waitingForAnswer
+    : pending ? messages.agent.waitingForApproval : active && !notice ? messages.runStatus.running : null;
   const reconnectButton = offline && (
     <Button className="action" onClick={() => setReconnect((current) => current + 1)}>{messages.retry}</Button>
   );
@@ -239,7 +239,7 @@ export function Conversation({
                 {sessionId && activities?.map((activity) => (
                   <ChatActivity key={activity.id} activity={activity} messages={messages.agent}
                     workspaceId={workspaceId} workspacePath={snapshot?.session.workspacePath ?? ""} sessionId={sessionId}
-                    canAnswer={pendingApproval?.id === activity.id && !offline} />
+                    canAnswer={pending?.id === activity.id && !offline} />
                 ))}
                 {activities && runEnd && <li className="conversation-message">{runEnd}</li>}
               </Fragment>

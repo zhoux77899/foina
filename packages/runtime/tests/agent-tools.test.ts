@@ -1,5 +1,7 @@
 import { afterEach, expect, test } from 'bun:test'
-import { link, mkdir, mkdtemp, readFile, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises'
+import {
+  chmod, link, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, stat, symlink, utimes, writeFile,
+} from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -20,7 +22,9 @@ async function fixture() {
   const outside = join(base, 'outside')
   await Promise.all([mkdir(workspace), mkdir(outside)])
   const tool = (name: AgentToolName, args: Record<string, unknown>) => prepareAgentTool(name, args, workspace, [])
-  return { workspace, outside, tool }
+  const replace = (path: string, oldText: string, newText: string) =>
+    tool('edit_file', { path, mode: 'replace', oldText, newText })
+  return { workspace, outside, tool, replace }
 }
 
 async function canCreateDirectoryLink(): Promise<boolean> {
@@ -143,6 +147,173 @@ test('shows the proposed diff without writing and verifies the old content befor
   await expect(readFile(join(workspace, 'new.txt'))).rejects.toMatchObject({ code: 'ENOENT' })
   expect(await create.execute(signal)).toEqual({ text: 'File created.' })
   expect(await readFile(join(workspace, 'new.txt'), 'utf8')).toBe('New text\n')
+})
+
+test('previews both complete fragments and replaces the exact approved text literally', async () => {
+  const { outside, tool } = await fixture()
+  const path = join(outside, 'source.txt')
+  const oldText = 'start\ncommon\r\nmore\r🦦.*'
+  const newText = 'start\ncommon\r\nmore\r$&$1$$\n'
+  const prefix = '\ufeffprivate prefix\r\n'
+  const suffix = 'private suffix\n'
+  await writeFile(path, prefix + oldText + suffix)
+  if (process.platform !== 'win32') await chmod(path, 0o775)
+  const mode = (await stat(path)).mode & 0o777
+  const args = { path, mode: 'replace', oldText, newText }
+  const prepared = await tool('edit_file', args)
+  expect(prepared.approvalRequired).toBe(true)
+  expect(prepared.details).toEqual({
+    action: 'edit_file', path, mode: 'replace', external: true,
+    diff: '-start\n-common\n\\ CRLF line ending\n-more\n\\ CR line ending\n-🦦.*\n\\ No newline at end of fragment\n'
+      + '+start\n+common\n\\ CRLF line ending\n+more\n\\ CR line ending\n+$&$1$$',
+  })
+  expect(await readFile(path, 'utf8')).toBe(prefix + oldText + suffix)
+  args.newText = 'different replacement'
+  expect(await prepared.execute(signal)).toEqual({ text: 'File updated.' })
+  expect(await readFile(path, 'utf8')).toBe(prefix + newText + suffix)
+  expect((await stat(path)).mode & 0o777).toBe(mode)
+  expect(await readdir(outside)).toEqual(['source.txt'])
+})
+
+test('fragment replacement respects the project, personal read roots and private Runtime data', async () => {
+  const { workspace, outside } = await fixture()
+  const personal = join(outside, '.foina')
+  const privateRoot = join(workspace, 'runtime')
+  await Promise.all([mkdir(personal), mkdir(privateRoot)])
+  const context = { ...await resolveProjectContext(workspace, [privateRoot]), personalReadRoots: [personal] }
+  for (const directory of [workspace, personal, privateRoot, outside]) {
+    const path = join(directory, 'source.txt')
+    await writeFile(path, 'old text')
+    const args = { path, mode: 'replace', oldText: 'old', newText: 'new' }
+    const prepared = await prepareAgentTool('edit_file', args, workspace, [], context)
+    expect(prepared.approvalRequired).toBe(directory !== workspace)
+    if (!prepared.approvalRequired) await prepared.execute(signal)
+    expect(await readFile(path, 'utf8')).toBe(directory === workspace ? 'new text' : 'old text')
+  }
+})
+
+test('removes a fragment only when explicitly requested', async () => {
+  const { workspace, replace, tool } = await fixture()
+  const path = join(workspace, 'source.txt')
+  await writeFile(path, 'before\r\nremove\r\nafter')
+  const whole = await tool('edit_file', { path, oldText: 'remove\r\n', newText: '' })
+  await expect(whole.execute(signal)).rejects.toMatchObject({ code: 'target-changed' })
+  const deletion = await replace(path, 'remove\r\n', '')
+  expect(deletion.details).toMatchObject({ diff: '-remove\n\\ CRLF line ending' })
+  await deletion.execute(signal)
+  expect(await readFile(path, 'utf8')).toBe('before\r\nafter')
+})
+
+test('fragment arguments require distinct text and enforce UTF-8 byte limits', async () => {
+  const { tool } = await fixture()
+  const full = '🦦'.repeat(16 * 1024)
+  const args = { path: 'source.txt', mode: 'replace', oldText: 'old', newText: 'new' }
+  for (const invalid of [
+    { oldText: null }, { oldText: '' }, { oldText: 'new' }, { oldText: full + 'x' }, { newText: full + 'x' },
+    { oldText: 'x\0' }, { newText: '\ud800' }, { mode: 'unknown' },
+  ]) {
+    await expect(tool('edit_file', { ...args, ...invalid })).rejects.toMatchObject({ code: 'invalid-arguments' })
+  }
+  const missing = await tool('edit_file', { ...args, oldText: full })
+  await expect(missing.execute(signal)).rejects.toMatchObject({ code: 'not-found' })
+})
+
+test('fragment replacement requires exactly one match in the whole UTF-8 file, including overlaps', async () => {
+  const { workspace, replace } = await fixture()
+  const path = join(workspace, 'source.txt')
+  for (const [original, oldText, code] of [
+    ['Needle\r\n', 'needle\r\n', 'no-match'],
+    ['Needle\r\n', 'Needle\n', 'no-match'],
+    ['aaa', 'aa', 'ambiguous-match'],
+    ['match' + 'x'.repeat(70_000) + 'match', 'match', 'ambiguous-match'],
+    ['match\0', 'match', 'invalid-text'],
+  ] as const) {
+    await writeFile(path, original)
+    const prepared = await replace(path, oldText, 'new')
+    await expect(prepared.execute(signal)).rejects.toMatchObject({ code })
+    expect(await readFile(path, 'utf8')).toBe(original)
+  }
+})
+
+test('fragment replacement bounds the complete original and resulting files at one MiB', async () => {
+  const { workspace, replace } = await fixture()
+  const path = join(workspace, 'large.txt')
+  const prefix = 'x'.repeat(1024 * 1024 - 4)
+  await writeFile(path, prefix + 'old')
+  const exact = await replace(path, 'old', '🦦')
+  await exact.execute(signal)
+  expect(await readFile(path, 'utf8')).toBe(prefix + '🦦')
+  const growth = await replace(path, '🦦', '🦦!')
+  await expect(growth.execute(signal)).rejects.toMatchObject({ code: 'file-too-large' })
+  expect(await readFile(path, 'utf8')).toBe(prefix + '🦦')
+  await writeFile(path, prefix + '🦦!')
+  const shrink = await replace(path, '🦦', '')
+  await expect(shrink.execute(signal)).rejects.toMatchObject({ code: 'file-too-large' })
+  expect(await readFile(path, 'utf8')).toBe(prefix + '🦦!')
+})
+
+test('a fragment edit rejects changed metadata and replaced files even if the match is still unique', async () => {
+  const { outside, replace } = await fixture()
+  const path = join(outside, 'source.txt')
+  await writeFile(path, 'left old')
+  const changed = await replace(path, 'old', 'new')
+  await writeFile(path, 'kept old')
+  await utimes(path, 1_700_000_000, 1_700_000_000)
+  await expect(changed.execute(signal)).rejects.toMatchObject({ code: 'target-changed' })
+  const replaced = await replace(path, 'old', 'new')
+  await rename(path, join(outside, 'original.txt'))
+  await writeFile(path, 'kept old')
+  await expect(replaced.execute(signal)).rejects.toMatchObject({ code: 'target-changed' })
+  expect(await readFile(path, 'utf8')).toBe('kept old')
+})
+
+test('fragment edits release the shared edit lock on cancellation and leave no temporary files', async () => {
+  const { workspace, replace, tool } = await fixture()
+  const path = join(workspace, 'source.txt')
+  await writeFile(path, 'one old value')
+  const fragment = await replace(path, 'old', 'new')
+  const whole = await tool('edit_file', { path, oldText: 'one old value', newText: 'another' })
+  const controller = new AbortController()
+  const execution = fragment.execute(controller.signal)
+  const concurrent = whole.execute(signal)
+  controller.abort(new Error('Canceled edit'))
+  await expect(concurrent).rejects.toMatchObject({ code: 'target-changed' })
+  await expect(execution).rejects.toThrow('Canceled edit')
+  expect(await readdir(workspace)).toEqual(['source.txt'])
+  expect(await readFile(path, 'utf8')).toBe('one old value')
+  await fragment.execute(signal)
+  expect(await readFile(path, 'utf8')).toBe('one new value')
+})
+
+test('fragment edits reject hard links and parent traversal', async () => {
+  const { workspace, outside, replace } = await fixture()
+  const path = join(outside, 'source.txt')
+  await writeFile(path, 'one old value')
+  await link(path, join(workspace, 'alias.txt'))
+  await expect(replace('../outside/source.txt', 'old', 'new')).rejects.toMatchObject({ code: 'invalid-target' })
+  const alias = await replace('alias.txt', 'old', 'new')
+  await expect(alias.execute(signal)).rejects.toMatchObject({ code: 'invalid-target' })
+  expect(await readFile(path, 'utf8')).toBe('one old value')
+})
+
+test.skipIf(!directoryLinksAvailable)('fragment edits do not follow a parent link swapped in after preparation', async () => {
+  const { workspace, outside, replace } = await fixture()
+  const parent = join(workspace, 'source')
+  await mkdir(parent)
+  await writeFile(join(parent, 'note.txt'), 'one old value')
+  await writeFile(join(outside, 'note.txt'), 'one old value')
+  const prepared = await replace(join('source', 'note.txt'), 'old', 'new')
+  await rename(parent, join(workspace, 'original'))
+  await symlink(outside, parent, process.platform === 'win32' ? 'junction' : 'dir')
+  await expect(prepared.execute(signal)).rejects.toMatchObject({ code: 'invalid-target' })
+  expect(await readFile(join(outside, 'note.txt'), 'utf8')).toBe('one old value')
+})
+
+test.skipIf(process.platform !== 'win32')('fragment edits reject Windows device paths, streams and drive-relative paths', async () => {
+  const { replace } = await fixture()
+  for (const path of ['CON.txt', 'note.txt:stream', 'C:relative.txt', '\\\\server\\share\\file.txt']) {
+    await expect(replace(path, 'old', 'new')).rejects.toMatchObject({ code: 'invalid-target' })
+  }
 })
 
 test('preserves command quoting, starts on execution, and reports a nonzero exit', async () => {

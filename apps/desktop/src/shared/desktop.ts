@@ -1,5 +1,5 @@
 import type { Session } from '../../../../packages/runtime/src/client'
-import type { AgentSkills, AgentToolOutput, ApprovalDecision, ApprovalResult } from '../../../../packages/runtime/src/agent'
+import type { AgentAnswer, AgentSkills, AgentToolOutput, ApprovalDecision, ApprovalResult, QuestionResult } from '../../../../packages/runtime/src/agent'
 import type { ConversationUpdate, ModelCommand, ModelCommandResult, ModelRef, SubmitResult } from '../../../../packages/runtime/src/conversation'
 
 export type AppLanguage = 'en' | 'zh-Hans'
@@ -63,6 +63,7 @@ export interface DesktopBridge {
   onConversation(listener: (event: DesktopConversationEvent) => void): () => void
   cancelRun(workspaceId: string, sessionId: string, runId: string): Promise<void>
   answerAgentApproval(workspaceId: string, sessionId: string, activityId: string, decision: ApprovalDecision): Promise<ApprovalResult>
+  answerAgentQuestion(workspaceId: string, sessionId: string, activityId: string, answers: AgentAnswer[]): Promise<QuestionResult>
   agentOutput(workspaceId: string, sessionId: string, activityId: string): Promise<AgentToolOutput | null>
   agentSkills(workspaceId: string): Promise<AgentSkills>
   setSessionModel(workspaceId: string, sessionId: string, model: ModelRef): Promise<void>
@@ -91,6 +92,7 @@ export const desktopChannel = {
   conversation: 'desktop:conversation-event',
   cancelRun: 'desktop:cancel-run',
   answerAgentApproval: 'desktop:answer-agent-approval',
+  answerAgentQuestion: 'desktop:answer-agent-question',
   agentOutput: 'desktop:agent-output',
   agentSkills: 'desktop:agent-skills',
   setSessionModel: 'desktop:set-session-model',

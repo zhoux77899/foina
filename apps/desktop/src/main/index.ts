@@ -11,6 +11,7 @@ import {
   type IpcMainInvokeEvent,
 } from 'electron'
 import { createRuntimeClient, type Session } from '../../../../packages/runtime/src/client'
+import { isAgentAnswers } from '../../../../packages/runtime/src/agent-questions'
 import type { ModelCommand, ModelRef } from '../../../../packages/runtime/src/conversation'
 import { isApprovalDecision, parseModelCommand, RuntimeError, validText } from '../../../../packages/runtime/src/protocol'
 import {
@@ -226,6 +227,14 @@ async function start(): Promise<void> {
     const session = await requireSession(workspaceId, sessionId)
     if (!validText(activityId) || !isApprovalDecision(decision)) throw new Error('INVALID_APPROVAL')
     return runtime.answerAgentApproval(session.id, activityId, decision)
+  })
+  ipcMain.handle(desktopChannel.answerAgentQuestion, async (
+    event, workspaceId: unknown, sessionId: unknown, activityId: unknown, answers: unknown,
+  ) => {
+    requireAppWindow(event)
+    const session = await requireSession(workspaceId, sessionId)
+    if (!validText(activityId) || !isAgentAnswers(answers)) throw new Error('INVALID_ANSWERS')
+    return runtime.answerAgentQuestion(session.id, activityId, answers)
   })
   ipcMain.handle(desktopChannel.agentOutput, async (event, workspaceId: unknown, sessionId: unknown, activityId: unknown) => {
     requireAppWindow(event)

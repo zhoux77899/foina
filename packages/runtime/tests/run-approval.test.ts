@@ -1,20 +1,42 @@
-import { expect, test } from 'bun:test'
-import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises'
+import { expect, spyOn, test } from 'bun:test'
+import { mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import * as fileAccess from '../src/agent-file-access'
+import * as fileTools from '../src/agent-file-tools'
 import type { AgentModelMessage } from '../src/agent-model'
-import { prepareAgentTool } from '../src/agent-tools'
 import { openConversationStore } from '../src/conversation-store'
 import type { ConversationSnapshot, ModelRef, ModelService, Run } from '../src/conversation'
 import { createRunService } from '../src/run-service'
 import { openSessionStore } from '../src/sessions'
 
-test('the Run reads once only after its exact approval and returns each outcome to the model', async () => {
+const externalTools = ['read_file', 'glob_files', 'search_files', 'edit_file'] as const
+
+test.each(externalTools)('external %s accesses contents only after approval of that call', async (name) => {
   const directory = await realpath(await mkdtemp(join(tmpdir(), 'foina-run-approval-')))
   const workspace = join(directory, 'workspace')
-  const outside = join(directory, 'README.md')
+  const outside = join(directory, 'outside')
+  const file = join(outside, 'README.md')
+  const rules = join(outside, '.gitignore')
+  const original = 'private content marker'
+  const { args, result } = {
+    read_file: { args: { path: file }, result: original },
+    glob_files: { args: { path: outside, pattern: '**/*.md' }, result: 'README.md' },
+    search_files: {
+      args: { path: outside, mode: 'regex', query: 'marker$', glob: '**/*.md' }, result: 'README.md:1: ' + original,
+    },
+    edit_file: {
+      args: { path: file, mode: 'replace', oldText: 'marker', newText: 'updated' }, result: 'File updated.',
+    },
+  }[name]
   const sessions = openSessionStore(directory)
-  let reads = 0
+  // Observe the file operations themselves so premature access during preparation is visible.
+  const reads = spyOn(fileAccess, 'readAgentText')
+  const listings = spyOn(fileTools, 'listEntries')
+  const edits = spyOn(fileTools, 'editAgentFile')
+  const externalReads = () => reads.mock.calls.map(([target]) => target.path)
+    .filter((path) => fileAccess.containsPath(outside, path))
+  const externalListings = () => listings.mock.calls.filter(([target]) => target.path === outside).length
   const received: AgentModelMessage[] = []
   const model: ModelRef = { connectionId: 'test-provider', modelId: 'test-model' }
   const models: ModelService = {
@@ -22,7 +44,7 @@ test('the Run reads once only after its exact approval and returns each outcome 
     execute: async () => ({ status: 'success' }),
     async resolve() {
       return {
-        async *stream() { yield 'Read once' },
+        async *stream() { yield 'External tool' },
         async turn({ messages, tools }, _signal, emit) {
           if (!tools.length) return { role: 'assistant', calls: [], text: '{"decision":"finish"}', stopReason: 'stop' }
           const last = messages.at(-1)
@@ -32,24 +54,22 @@ test('the Run reads once only after its exact approval and returns each outcome 
             emit({ type: 'text', delta: 'Received the result.' })
             return { role: 'assistant', calls: [], text: 'Received the result.', stopReason: 'stop' }
           }
-          return { role: 'assistant', text: '', stopReason: 'tool-use', calls: [{ id: 'one-read', name: 'read_file', arguments: { path: outside } }] }
+          return { role: 'assistant', text: '', stopReason: 'tool-use', calls: [{ id: 'external', name, arguments: args }] }
         },
       }
     },
     setRecentModel: async () => {},
   }
-  const runs = createRunService(openConversationStore(sessions), models, {
-    async prepareTool(...input) {
-      const prepared = await prepareAgentTool(...input)
-      return {
-        ...prepared,
-        execute(signal) {
-          reads += 1
-          return prepared.execute(signal)
-        },
-      }
-    },
-  })
+  const runs = createRunService(openConversationStore(sessions), models)
+
+  async function expectUntouched(sessionId: string, activityId: string) {
+    expect(externalReads()).toEqual([])
+    expect(externalListings()).toBe(0)
+    expect(edits).not.toHaveBeenCalled()
+    expect(runs.output(sessionId, activityId)).toBeNull()
+    expect(await readFile(file, 'utf8')).toBe(original)
+    expect((await readdir(outside)).sort()).toEqual(['.gitignore', 'README.md'])
+  }
 
   async function until<T>(sessionId: string, select: (snapshot: ConversationSnapshot) => T | undefined): Promise<T> {
     const signal = AbortSignal.timeout(2000)
@@ -64,42 +84,55 @@ test('the Run reads once only after its exact approval and returns each outcome 
   }
 
   try {
-    await mkdir(workspace)
+    await Promise.all([mkdir(workspace), mkdir(outside)])
     await writeFile(join(workspace, '.git'), 'gitdir: ../metadata\n', 'utf8')
-    await writeFile(outside, 'read-count marker', 'utf8')
-    const declined = await runs.submit({ workspacePath: workspace, requestId: 'denied', text: 'Read it', model })
+    await writeFile(file, original)
+    await writeFile(rules, 'ignored-file.md\n')
+    const declined = await runs.submit({ workspacePath: workspace, requestId: 'denied', text: 'Use the external tool', model })
     if (declined.status !== 'accepted') throw new Error('Run not accepted')
     const sessionId = declined.session.id
     const deniedCall = await until(sessionId, (snapshot) => snapshot.activities.find(({ status }) => status === 'pending'))
-    expect(reads).toBe(0)
+    expect(deniedCall).toMatchObject({ kind: 'tool', approval: 'user', tool: { action: name, path: args.path, external: true } })
+    expect(JSON.stringify(deniedCall)).not.toContain(original)
+    await expectUntouched(sessionId, deniedCall.id)
     expect(runs.answerApproval(sessionId, deniedCall.id, 'deny')).toEqual({ status: 'accepted' })
     await until(sessionId, (snapshot) => snapshot.runs.find(({ id, status }) => id === declined.run.id && status === 'completed'))
-    expect(reads).toBe(0)
-    expect(received[0]).toMatchObject({ role: 'tool', isError: true, text: 'The user denied this tool call.' })
+    await expectUntouched(sessionId, deniedCall.id)
+    expect(received[0]).toMatchObject({ role: 'tool', name, isError: true, text: 'The user denied this tool call.' })
 
-    const allowed = await runs.submit({ sessionId, requestId: 'allowed', text: 'Read it now', model })
+    const allowed = await runs.submit({ sessionId, requestId: 'allowed', text: 'Try again', model })
     if (allowed.status !== 'accepted') throw new Error('Run not accepted')
     const allowedCall = await until(sessionId, (snapshot) => snapshot.activities.find(({ status }) => status === 'pending'))
-    expect(reads).toBe(0)
     expect(runs.answerApproval(sessionId, deniedCall.id, 'approve')).toEqual({ status: 'stale' })
+    await expectUntouched(sessionId, allowedCall.id)
     expect(runs.answerApproval(sessionId, allowedCall.id, 'approve')).toEqual({ status: 'accepted' })
     expect(runs.answerApproval(sessionId, allowedCall.id, 'approve')).toEqual({ status: 'stale' })
     await until(sessionId, (snapshot) => snapshot.runs.find(({ id, status }) => id === allowed.run.id && status === 'completed'))
-    expect(reads).toBe(1)
-    expect(received[1]).toMatchObject({ role: 'tool', isError: false, text: 'read-count marker' })
+    const expectedReads = name === 'glob_files' ? [rules] : name === 'search_files' ? [rules, file] : [file]
+    const expectedListings = name === 'glob_files' || name === 'search_files' ? 1 : 0
+    expect(externalReads()).toEqual(expectedReads)
+    expect(externalListings()).toBe(expectedListings)
+    expect(edits).toHaveBeenCalledTimes(name === 'edit_file' ? 1 : 0)
+    expect(await readFile(file, 'utf8')).toBe(name === 'edit_file' ? 'private content updated' : original)
+    expect(received[1]).toMatchObject({ role: 'tool', name, isError: false, text: result })
     const restored = openConversationStore(sessions).snapshot(sessionId)
     const summary = restored.activities.find(({ kind, runId }) => kind === 'thinking' && runId === allowed.run.id)
     expect(summary).toMatchObject({ status: 'completed', summary: 'Checking the approved result.' })
     expect(restored.messages.at(-1)?.text).toBe('Received the result.')
 
-    const canceled = await runs.submit({ sessionId, requestId: 'canceled', text: 'Read it again', model })
+    const canceled = await runs.submit({ sessionId, requestId: 'canceled', text: 'Try once more', model })
     if (canceled.status !== 'accepted') throw new Error('Run not accepted')
     const pending = await until(sessionId, (snapshot) => snapshot.activities.find(({ status }) => status === 'pending'))
     expect(await runs.cancel(sessionId, canceled.run.id)).toBe(true)
     expect(runs.answerApproval(sessionId, pending.id, 'approve')).toEqual({ status: 'stale' })
     expect(openConversationStore(sessions).snapshot(sessionId).activities.find(({ id }) => id === pending.id)?.status).toBe('expired')
-    expect(reads).toBe(1)
+    expect(externalReads()).toEqual(expectedReads)
+    expect(externalListings()).toBe(expectedListings)
+    expect(edits).toHaveBeenCalledTimes(name === 'edit_file' ? 1 : 0)
   } finally {
+    edits.mockRestore()
+    listings.mockRestore()
+    reads.mockRestore()
     runs.close()
     sessions.close()
     await rm(directory, { recursive: true, force: true })

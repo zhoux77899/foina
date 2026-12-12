@@ -25,7 +25,21 @@ export type AgentThinkingActivity = ActivityPosition & {
   summary: string
 }
 
-export type AgentActivity = AgentToolActivity | AgentThinkingActivity
+export type AgentQuestion = {
+  question: string
+  options?: { label: string; description?: string; recommended?: boolean }[]
+  multiple?: boolean
+}
+
+export type AgentAnswer = { skipped: true } | { selected: number[]; text?: string }
+export type QuestionResult = { status: 'accepted' | 'stale' }
+
+export type AgentQuestionActivity = ActivityPosition & {
+  kind: 'question'
+  questions: AgentQuestion[]
+} & ({ status: 'pending' | 'expired' } | { status: 'answered'; answers: AgentAnswer[] })
+
+export type AgentActivity = AgentToolActivity | AgentThinkingActivity | AgentQuestionActivity
 export type ApprovalDecision = 'approve' | 'deny'
 export type ApprovalResult = { status: 'accepted' | 'stale' }
 export type AgentSkills = { skills: AgentSkill[] }

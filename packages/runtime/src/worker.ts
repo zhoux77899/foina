@@ -10,7 +10,7 @@ import { openConversationStore } from './conversation-store'
 import { createModelService } from './models'
 import {
   commandSocketTimeout, conversationProtocolVersion, createPeer, encodeFrame, isRecord, isSecret, matchesProof,
-  newSecret, proof, protocolVersion, RuntimeError, successResult, type RuntimeIdentity,
+  newSecret, proof, protocolVersion, RuntimeError, sessionSocketTimeout, successResult, type RuntimeIdentity,
 } from './protocol'
 import { createRunService } from './run-service'
 import { acquireRuntimeOwner, openSessionStore, readCommand } from './sessions'
@@ -70,7 +70,7 @@ async function handleConnection(
   socket: Socket, token: string, identity: RuntimeIdentity, sessions: ReturnType<typeof openSessionStore>,
   runs: RunService, models: ModelService,
 ): Promise<void> {
-  const peer = createPeer(socket)
+  const peer = createPeer(socket, sessionSocketTimeout)
   try {
     const hello = await peer.read()
     if (!isRecord(hello) || hello.version !== protocolVersion || !isSecret(hello.nonce)) {
@@ -123,6 +123,9 @@ async function handleConnection(
           break
         case 'answer-agent-approval':
           await peer.send(successResult(runs.answerApproval(command.sessionId, command.activityId, command.decision)))
+          break
+        case 'answer-agent-question':
+          await peer.send(successResult(runs.answerQuestion(command.sessionId, command.activityId, command.answers)))
           break
         case 'agent-output':
           await peer.send(successResult(runs.output(command.sessionId, command.activityId)))

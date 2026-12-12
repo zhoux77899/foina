@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { opendir, realpath } from 'node:fs/promises'
 import { isAbsolute, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
+import { isAgentAnswers } from './agent-questions'
 import {
   encodeFrame, isApprovalDecision, isModelRef, isRecord, modelRef, parseModelCommand, RuntimeError, successResult,
   validText, type Command, type Session,
@@ -34,6 +35,9 @@ export function readCommand(value: unknown): Command {
         if (value.command === 'agent-output') return { command: value.command, sessionId: value.sessionId, activityId: value.activityId }
         if (value.command === 'answer-agent-approval' && isApprovalDecision(value.decision)) {
           return { command: value.command, sessionId: value.sessionId, activityId: value.activityId, decision: value.decision }
+        }
+        if (value.command === 'answer-agent-question' && isAgentAnswers(value.answers)) {
+          return { command: value.command, sessionId: value.sessionId, activityId: value.activityId, answers: value.answers }
         }
       }
       if (value.command === 'set-session-model' && isModelRef(value.model)) {

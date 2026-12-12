@@ -233,13 +233,15 @@ test('deduplicates drafts, preserves partial output, and recovers an interrupted
   assert.equal(largeSnapshot.messages.at(-1).text.length, 4 * 1024 * 1024 + 32);
 });
 
-test('reports earlier authenticated Runtime versions on the current discovery path', { timeout: 20_000 }, async (t) => {
+test('checks the conversation version and waits for a busy Runtime during a Session', { timeout: 20_000 }, async (t) => {
   const directory = await mkdtemp(join(tmpdir(), 'foina-runtime-capability-'));
   const runtime = createRuntimeFixture(join(directory, 'runtime'));
   const endpoint = process.platform === 'win32' ? `\\\\.\\pipe\\foina-runtime-${randomUUID()}` : join(directory, 'runtime.sock');
   const token = 'a'.repeat(64);
   const nonce = 'b'.repeat(64);
   let conversationVersion;
+  let delayChallenge = false;
+  const received = [];
   const server = createSocketServer((socket) => {
     const lines = createInterface({ input: socket });
     void (async () => {
@@ -247,11 +249,18 @@ test('reports earlier authenticated Runtime versions on the current discovery pa
       const { nonce: clientNonce } = JSON.parse(line);
       const proof = createHmac('sha256', Buffer.from(token, 'hex'))
         .update(`foina-runtime-v1:server:${clientNonce}:${nonce}`).digest('hex');
+      // Windows process creation can delay the next handshake past the two-second discovery timeout.
+      if (delayChallenge) await delay(2300);
+      if (socket.destroyed) return;
       const request = once(lines, 'line');
       socket.write(`${JSON.stringify({ nonce, proof })}\n`);
       const [body] = await request;
-      assert.equal(JSON.parse(body).request.command, 'identity');
-      socket.end(`${JSON.stringify({ ok: true, result: { id: 'previous-runtime', pid: process.pid, conversationVersion } })}\n`);
+      const { command } = JSON.parse(body).request;
+      received.push(command);
+      if (command === 'answer-agent-question') await delay(2300);
+      const result = command === 'identity'
+        ? { id: 'fixture-runtime', pid: process.pid, conversationVersion } : { status: 'stale' };
+      socket.end(`${JSON.stringify({ ok: true, result })}\n`);
     })().catch(() => socket.destroy());
   });
   let stopped = false;
@@ -274,4 +283,13 @@ test('reports earlier authenticated Runtime versions on the current discovery pa
   await assert.rejects(runtime.observer.connect(), { code: 'legacy-runtime-active' });
   conversationVersion = 2;
   await assert.rejects(runtime.observer.connect(), { code: 'legacy-runtime-active' });
+  conversationVersion = 3;
+  await assert.rejects(runtime.observer.connect(), { code: 'legacy-runtime-active' });
+  conversationVersion = 4;
+  await runtime.observer.connect();
+  delayChallenge = true;
+  assert.deepEqual(await runtime.observer.answerAgentApproval('session', 'activity', 'approve'), { status: 'stale' });
+  delayChallenge = false;
+  assert.deepEqual(await runtime.observer.answerAgentQuestion('session', 'question', [{ skipped: true }]), { status: 'stale' });
+  assert.deepEqual(received, ['identity', 'identity', 'identity', 'identity', 'answer-agent-approval', 'answer-agent-question']);
 });

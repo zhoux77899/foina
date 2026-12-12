@@ -1,6 +1,6 @@
 export type AgentToolFailure = 'unknown-tool' | 'invalid-arguments' | 'invalid-target' | 'not-found'
   | 'access-denied' | 'read-failed' | 'write-failed' | 'command-failed' | 'file-too-large'
-  | 'invalid-text' | 'target-changed' | 'timed-out' | 'unknown-skill'
+  | 'invalid-text' | 'target-changed' | 'timed-out' | 'unknown-skill' | 'no-match' | 'ambiguous-match'
 
 export class AgentToolError extends Error {
   constructor(readonly code: AgentToolFailure) {

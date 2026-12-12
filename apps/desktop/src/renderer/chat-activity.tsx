@@ -1,7 +1,8 @@
-import { useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type { AgentActivity, AgentToolActivity, AgentToolOutput, ApprovalDecision } from "../../../../packages/runtime/src/agent";
 import type { AgentMessages } from "./agent-messages";
 import { Button } from "./board-ui/buttons";
+import { QuestionActivity } from "./chat-questions";
 import { DownGlyph } from "./icons";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "./shadcn-ui/collapsible";
 
@@ -84,7 +85,11 @@ function ToolActivity({ activity, messages, workspaceId, workspacePath, sessionI
   const disabled = !canAnswer || decisionState === "sending" || decisionState === "sent";
   const target = tool.action === "invalid" ? tool.name : tool.path;
   const edited = tool.action === "edit_file";
-  const title = edited && tool.mode === "create" ? messages.createFile : messages.actions[tool.action];
+  const diff = edited ? tool.diff : "";
+  const preview = useMemo(() => messages.diffText(diff), [messages, diff]);
+  const title = edited && tool.mode === "create" ? messages.createFile
+    : edited && tool.mode === "replace" ? messages.replaceText : messages.actions[tool.action];
+  const pattern = tool.action === "glob_files" ? tool.pattern : tool.action === "search_files" ? tool.glob : undefined;
   const approved = approval !== "automatic" && tool.action !== "invalid" && tool.action !== "use_skill"
     && !pending && status !== "denied" && status !== "expired";
   return (
@@ -112,7 +117,20 @@ function ToolActivity({ activity, messages, workspaceId, workspacePath, sessionI
           <p className="activity-meta">{messages.lineRange(tool.startLine, tool.endLine)}</p>
         )}
         {tool.action === "search_files" && (
-          <div className="activity-meta"><bdi>{tool.query}</bdi>{tool.caseSensitive && ` · ${messages.caseSensitive}`}</div>
+          <div className="activity-target">
+            <span className="activity-meta">{tool.mode === "regex" ? messages.regex : messages.literal} · </span>
+            <bdi>{JSON.stringify(tool.query)}</bdi>
+            <span className="activity-meta"> · {tool.caseSensitive ? messages.caseSensitive : messages.caseInsensitive}</span>
+          </div>
+        )}
+        {pattern && (
+          <div className="activity-target">
+            <span className="activity-meta">{messages.pathPattern} </span><bdi>{pattern}</bdi>
+          </div>
+        )}
+        {(tool.action === "glob_files" || tool.action === "search_files") && (
+          <p className="activity-meta">{tool.includeIgnored === undefined ? messages.legacySearch
+            : tool.includeIgnored ? messages.includesIgnored : messages.respectsIgnore}</p>
         )}
         {tool.action === "run_command" && (
           <>
@@ -120,9 +138,9 @@ function ToolActivity({ activity, messages, workspaceId, workspacePath, sessionI
             <ActivityText text={tool.command} label={messages.actions.run_command} />
           </>
         )}
-        {edited && (pending ? <ActivityText text={tool.diff} label={messages.changes} /> : (
+        {edited && (pending ? <ActivityText text={preview} label={messages.changes} /> : (
           <ActivityDisclosure label={messages.changes}>
-            <ActivityText text={tool.diff} label={messages.changes} />
+            <ActivityText text={preview} label={messages.changes} />
           </ActivityDisclosure>
         ))}
         {activity.exitCode !== undefined && <p className="activity-meta">{messages.exitCode(activity.exitCode)}</p>}
@@ -164,6 +182,7 @@ function ToolActivity({ activity, messages, workspaceId, workspacePath, sessionI
 
 export function ChatActivity({ activity, ...props }: ActivityProps & { activity: AgentActivity }) {
   if (activity.kind === "tool") return <ToolActivity activity={activity} {...props} />;
+  if (activity.kind === "question") return <QuestionActivity activity={activity} {...props} />;
 
   const label = props.messages.thinkingStatus[activity.status];
   return (

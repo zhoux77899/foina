@@ -197,11 +197,11 @@ async function createConversationProvider(t, externalReadme = "README.md") {
           ...chunk, choices: [{ index: 0, delta: { role: "assistant", content }, finish_reason: null }],
         })}\n\n`);
       },
-      callRead(path) {
+      call(name, args) {
         if (!response.destroyed) response.write(`data: ${JSON.stringify({
           ...chunk, choices: [{ index: 0, finish_reason: null, delta: {
-            role: "assistant", tool_calls: [{ index: 0, id: `call_fixture_read_${requests.length}`, type: "function",
-              function: { name: "read_file", arguments: JSON.stringify({ path }) } }],
+            role: "assistant", tool_calls: [{ index: 0, id: `call_fixture_${requests.length}`, type: "function",
+              function: { name, arguments: JSON.stringify(args) } }],
           } }],
         })}\n\n`);
       },
@@ -252,16 +252,32 @@ async function createConversationProvider(t, externalReadme = "README.md") {
         reply.finish();
       } else if (prompt === "Read the external README" || prompt === "Request the external README again") {
         reply.delta("I will request the README.");
-        reply.callRead(externalReadme);
+        reply.call("read_file", { path: externalReadme });
         reply.finish("tool_calls");
       } else if (prompt === "Read the project note") {
-        reply.callRead("note.txt");
+        reply.call("read_file", { path: "note.txt" });
+        reply.finish("tool_calls");
+      } else if (prompt === "Ask for preferences") {
+        reply.call("ask_question", { questions: [
+          { question: "Choose a format", options: [{ label: "Text", recommended: true }, { label: "JSON" }] },
+          { question: "Which checks?", multiple: true, options: [{ label: "Types" }, { label: "Tests" }] },
+          { question: "What is the title?" },
+          { question: "Who will review it?" },
+        ] });
+        reply.finish("tool_calls");
+      } else if (prompt === "Search the external folder") {
+        reply.call("search_files", { path: externalReadme, mode: "regex", query: "^draft$", glob: "**/*.md",
+          includeIgnored: true, caseSensitive: false });
+        reply.finish("tool_calls");
+      } else if (prompt === "Replace the external fragment") {
+        reply.call("edit_file", { path: join(externalReadme, "note.md"), mode: "replace", oldText: "draft", newText: "published" });
         reply.finish("tool_calls");
       } else if (prompt === "Check the blocked case") {
         reply.delta("I found a missing setting. Please tell me its value so I can continue.");
         reply.finish();
       } else if (messages.at(-1).role === "tool") {
-        reply.delta(prompt.includes("immutable-read-marker") ? "I received the README."
+        reply.delta(prompt.includes("Choose a format") ? "Preferences received."
+          : prompt.includes("immutable-read-marker") ? "I received the README."
           : prompt.includes("project-note-marker") ? "I received the note." : "The request was denied.");
         reply.finish();
       } else {
@@ -699,6 +715,88 @@ test("discovers project skills and distinguishes approvals, automatic tools, and
   await expect(raw.locator("strong")).toHaveCount(0);
 });
 
+test("answers questions inline and reviews external search and replacement details", { timeout: 60_000 }, async (t) => {
+  const fixture = await createFixture(t);
+  await writeFile(fixture.preferencesFile, JSON.stringify({ version: 1, languagePreference: "en", recentWorkspaces: [] }));
+  const note = join(fixture.second, "note.md");
+  await writeFile(note, "unseen context\ndraft\n");
+  const fake = await createConversationProvider(t, fixture.second);
+  const { client } = fixture.runtime;
+  await client.connect();
+  await client.modelCommand({ action: "save-provider", provider: {
+    label: "Local fixture", protocol: "openai-completions", baseUrl: fake.baseUrl, auth: "none",
+    models: [{ id: "deterministic-model", label: "Deterministic" }],
+  } });
+  const session = await client.createSession(fixture.first, "Questions and approvals");
+  const { app, window } = await fixture.launch();
+  await respondToPicker(app, window.getByTestId("sidebar-open"), fixture.first);
+  await sessionButton(window, session.title).press("Enter");
+  await window.getByTestId("chat-model").press("Enter");
+  await window.getByRole("option", { name: /^Deterministic.*Local fixture$/ }).press("Enter");
+  const prompt = window.getByTestId("chat-prompt");
+  const send = window.getByRole("button", { name: "Send", exact: true });
+  async function request(text) {
+    await expect(send).toBeVisible();
+    await prompt.fill(text);
+    await prompt.press(process.platform === "darwin" ? "Meta+Enter" : "Control+Enter");
+  }
+  await request("Ask for preferences");
+  const card = window.getByTestId("chat-question-activity").first();
+  await expect(card).toHaveAttribute("data-status", "pending");
+  await expect(card.getByRole("button", { name: "Approve once" })).toHaveCount(0);
+  await expect(card.getByRole("radio", { name: /Text.*Recommended/ })).not.toBeChecked();
+  await expect(window.getByRole("button", { name: "Stop", exact: true })).toBeVisible();
+  await prompt.fill("Keep this draft");
+  const submit = card.getByRole("button", { name: "Submit answers" });
+  await expect(submit).toBeDisabled();
+  await card.getByRole("radio", { name: "JSON" }).press("Space");
+  await card.getByRole("checkbox", { name: "Types" }).press("Space");
+  await card.getByRole("checkbox", { name: "Tests" }).press("Space");
+  await card.getByRole("textbox", { name: "Other answer" }).last().fill("Lint");
+  await card.getByRole("textbox", { name: "Your answer" }).first().fill("Release notes");
+  await expect(submit).toBeDisabled();
+  await card.getByRole("button", { name: "Skip", exact: true }).last().press("Enter");
+  await expect(submit).toBeEnabled();
+  await submit.press("Enter");
+  await expect(card).toHaveAttribute("data-status", "answered");
+  for (const answer of ["JSON", "Types", "Tests", "Lint", "Release notes", "Skipped"]) {
+    await expect(card.getByText(answer, { exact: true })).toBeVisible();
+  }
+  await expect(prompt).toHaveValue("Keep this draft");
+  await expect(window.getByText("Preferences received.")).toBeVisible();
+  const tool = window.getByTestId("chat-tool-activity").last();
+  await request("Search the external folder");
+  await expect(tool).toHaveAttribute("data-status", "pending");
+  for (const detail of ["Regular expression", "^draft$", "Case insensitive", "**/*.md", "Includes ignored files"]) {
+    await expect(tool).toContainText(detail);
+  }
+  await tool.getByRole("button", { name: "Deny" }).press("Enter");
+  await request("Replace the external fragment");
+  await expect(tool).toHaveAttribute("data-status", "pending");
+  await expect(tool).toContainText("Replace text");
+  await expect(tool.locator("pre")).toContainText("-draft");
+  await expect(tool.locator("pre")).toContainText("+published");
+  await expect(tool).not.toContainText("unseen context");
+  assert.equal(await readFile(note, "utf8"), "unseen context\ndraft\n");
+  await tool.getByRole("button", { name: "Approve once" }).press("Enter");
+  await expect(tool).toHaveAttribute("data-status", "succeeded");
+  assert.equal(await readFile(note, "utf8"), "unseen context\npublished\n");
+  await request("Ask for preferences");
+  const second = window.getByTestId("chat-question-activity").last();
+  await expect(second).toHaveAttribute("data-status", "pending");
+  await window.getByRole("button", { name: "Stop", exact: true }).press("Enter");
+  await expect(second).toHaveAttribute("data-status", "expired");
+  await expect(second.getByRole("button")).toHaveCount(0);
+  await window.getByTestId("settings-open").click();
+  await selectSetting(window, "language", "简体中文");
+  await window.getByTestId("settings-back").press("Enter");
+  await expect(card).toContainText("已跳过");
+  await expect(second).toContainText("已过期");
+  await tool.getByRole("button", { name: "拟议变更" }).press("Enter");
+  await expect(tool.locator("pre")).toContainText("片段末尾没有换行符");
+  await expect(tool.locator("pre")).toContainText("+published");
+});
+
 test("opens, cancels, retries, and switches workspaces from the built desktop app", async (t) => {
   const fixture = await createFixture(t);
   const firstSession = await fixture.runtime.client.createSession(fixture.first, "First project session");
@@ -842,7 +940,7 @@ test("restores saved projects, language, and theme behind an isolated preload", 
   assert.deepEqual(exposed, {
     require: "undefined",
     members: [
-      "agentOutput", "agentSkills", "answerAgentApproval", "cancelRun", "copySessionId", "exportConversation", "getState", "listSessions",
+      "agentOutput", "agentSkills", "answerAgentApproval", "answerAgentQuestion", "cancelRun", "copySessionId", "exportConversation", "getState", "listSessions",
       "modelCommand", "onConversation", "openSession", "openWorkspace", "pickWorkspace",
       "platform", "setLanguagePreference", "setSessionModel", "setThemePreference",
       "startObservation", "stopObservation", "submitPrompt",

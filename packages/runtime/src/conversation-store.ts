@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import type { AgentActivity, AgentToolOutput } from './agent'
+import type { AgentActivity, AgentQuestionActivity, AgentToolOutput } from './agent'
 import type { AgentModelMessage } from './agent-model'
 import type {
   ConversationEvent, ConversationMessage, ConversationSnapshot, ModelFailure, ModelRef,
@@ -208,7 +208,7 @@ export function openConversationStore(sessions: SessionStore) {
     const events: ConversationEvent[] = []
     for (const item of runActivities.all(row.id)) {
       const activity = JSON.parse(item.activity as string) as AgentActivity
-      if (activity.kind === 'tool' && activity.status === 'pending') {
+      if (activity.status === 'pending') {
         events.push(saveActivity(row.sessionId, { ...activity, status: 'expired' }))
       } else if (activity.status === 'running') {
         events.push(saveActivity(row.sessionId, { ...activity, status: 'interrupted' }))
@@ -343,6 +343,16 @@ export function openConversationStore(sessions: SessionStore) {
     activity(sessionId: string, activity: AgentActivity, output?: AgentToolOutput): ConversationEvent | undefined {
       if (activeRun.get(sessionId)?.id !== activity.runId) return undefined
       return transaction(() => saveActivity(sessionId, activity, output))
+    },
+    answerQuestion(
+      sessionId: string, activity: Extract<AgentQuestionActivity, { status: 'answered' }>,
+      transcript: readonly AgentModelMessage[],
+    ): ConversationEvent | undefined {
+      if (activeRun.get(sessionId)?.id !== activity.runId) return undefined
+      return transaction(() => {
+        writeTranscript.run(activity.runId, JSON.stringify(transcript))
+        return saveActivity(sessionId, activity)
+      })
     },
     output(sessionId: string, activityId: string): AgentToolOutput | null {
       sessionById(sessionId)

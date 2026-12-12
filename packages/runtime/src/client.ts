@@ -1,7 +1,7 @@
 import { spawn, type ChildProcess } from 'node:child_process'
 import { createConnection, type Socket } from 'node:net'
 import { setTimeout } from 'node:timers/promises'
-import type { AgentSkills, AgentToolOutput, ApprovalDecision, ApprovalResult } from './agent'
+import type { AgentAnswer, AgentSkills, AgentToolOutput, ApprovalDecision, ApprovalResult, QuestionResult } from './agent'
 import {
   defaultRuntimeDirectory, existingLegacyRuntimeDirectory, readDiscovery, requirePrivateDirectory, type Discovery,
 } from './discovery'
@@ -10,9 +10,9 @@ import type {
 } from './conversation'
 import {
   commandSocketTimeout, conversationProtocolVersion, createPeer, isAgentActivity, isAgentSkills, isAgentToolOutput,
-  isApprovalResult, isConversationEvent, isConversationMessage, isErrorCode, isIdentity,
+  isAnswerResult, isConversationEvent, isConversationMessage, isErrorCode, isIdentity,
   isModelCommandResult, isModelRef, isRecord, isRun, isSecret, isSequence, isSession, isSubmitResult, matchesProof,
-  newSecret, proof, protocolVersion, RuntimeError, type Command, type RuntimeIdentity, type Session,
+  newSecret, proof, protocolVersion, RuntimeError, sessionSocketTimeout, type Command, type RuntimeIdentity, type Session,
 } from './protocol'
 
 export { RuntimeError, type RuntimeErrorCode, type RuntimeIdentity, type Session } from './protocol'
@@ -38,6 +38,7 @@ export interface RuntimeClient {
   observeConversation(sessionId: string, signal?: AbortSignal): AsyncIterable<ConversationUpdate>
   cancelRun(sessionId: string, runId: string): Promise<boolean>
   answerAgentApproval(sessionId: string, activityId: string, decision: ApprovalDecision): Promise<ApprovalResult>
+  answerAgentQuestion(sessionId: string, activityId: string, answers: AgentAnswer[]): Promise<QuestionResult>
   agentOutput(sessionId: string, activityId: string): Promise<AgentToolOutput | null>
   agentSkills(workspacePath: string): Promise<AgentSkills>
   setSessionModel(sessionId: string, model: ModelRef): Promise<void>
@@ -85,7 +86,7 @@ function readRuntimeIdentity(value: unknown): RuntimeIdentity {
 }
 
 async function authenticate(socket: Socket, token: string, request: Command) {
-  const peer = createPeer(socket)
+  const peer = createPeer(socket, 'sessionId' in request ? sessionSocketTimeout : undefined)
   const nonce = newSecret()
   await peer.send({ version: protocolVersion, nonce })
   const challenge = await peer.read()
@@ -295,7 +296,12 @@ export function createRuntimeClient({
     },
     async answerAgentApproval(sessionId, activityId, decision) {
       const result = await request(await connect(), { command: 'answer-agent-approval', sessionId, activityId, decision })
-      if (!isApprovalResult(result)) throw new RuntimeError('incompatible')
+      if (!isAnswerResult(result)) throw new RuntimeError('incompatible')
+      return result
+    },
+    async answerAgentQuestion(sessionId, activityId, answers) {
+      const result = await request(await connect(), { command: 'answer-agent-question', sessionId, activityId, answers })
+      if (!isAnswerResult(result)) throw new RuntimeError('incompatible')
       return result
     },
     async agentOutput(sessionId, activityId) {

@@ -1,14 +1,18 @@
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
 import type { Socket } from 'node:net'
-import type { AgentActivity, AgentSkills, AgentToolOutput, ApprovalDecision, ApprovalResult } from './agent'
+import type { AgentActivity, AgentAnswer, AgentSkills, AgentToolOutput, ApprovalDecision, ApprovalResult, QuestionResult } from './agent'
+import { answersMatchQuestions, isAgentAnswers, isAgentQuestions } from './agent-questions'
 import type {
   ConversationEvent, ConversationMessage, ModelCommand, ModelCommandResult, ModelConfiguration,
   ModelFailure, ModelOption, ModelProtocol, ModelRef, Run, RunEndReason, SubmitPrompt, SubmitResult,
 } from './conversation'
 
 export const protocolVersion = 1
-export const conversationProtocolVersion = 3
+export const conversationProtocolVersion = 4
 export const socketTimeout = 2_000
+// Starting an approved process on Windows can block the Runtime past the
+// discovery timeout. Allow Session exchanges to finish without retrying decisions.
+export const sessionSocketTimeout = 10_000
 const frameLimit = 8 * 1024 * 1024
 
 export interface Session {
@@ -44,6 +48,7 @@ export type Command =
   | { command: 'observe-conversation'; sessionId: string }
   | { command: 'cancel-run'; sessionId: string; runId: string }
   | { command: 'answer-agent-approval'; sessionId: string; activityId: string; decision: ApprovalDecision }
+  | { command: 'answer-agent-question'; sessionId: string; activityId: string; answers: AgentAnswer[] }
   | { command: 'agent-output'; sessionId: string; activityId: string }
   | { command: 'agent-skills'; workspacePath: string }
   | { command: 'set-session-model'; sessionId: string; model: ModelRef }
@@ -62,8 +67,9 @@ export function validText(value: unknown): value is string {
 export function commandSocketTimeout(command: Command): number {
   if (command.command === 'observe-conversation') return 0
   if (command.command === 'model') return 45_000
-  if (command.command === 'submit-prompt' || command.command === 'cancel-run'
-    || command.command === 'agent-skills') return 10_000
+  if ('sessionId' in command || command.command === 'submit-prompt' || command.command === 'agent-skills') {
+    return sessionSocketTimeout
+  }
   return socketTimeout
 }
 
@@ -201,7 +207,7 @@ export function isApprovalDecision(value: unknown): value is ApprovalDecision {
   return value === 'approve' || value === 'deny'
 }
 
-export function isApprovalResult(value: unknown): value is ApprovalResult {
+export function isAnswerResult(value: unknown): value is ApprovalResult | QuestionResult {
   return isRecord(value) && (value.status === 'accepted' || value.status === 'stale')
 }
 
@@ -227,8 +233,14 @@ function isAgentTool(value: unknown): boolean {
     case 'read_file': return (value.startLine === undefined || Number.isSafeInteger(value.startLine))
       && (value.endLine === undefined || Number.isSafeInteger(value.endLine))
     case 'list_directory': return true
+    case 'glob_files': return validText(value.pattern) && typeof value.includeIgnored === 'boolean'
     case 'search_files': return validText(value.query) && typeof value.caseSensitive === 'boolean'
-    case 'edit_file': return typeof value.diff === 'string' && (value.mode === 'create' || value.mode === 'update')
+      && (value.mode === undefined
+        ? value.glob === undefined && value.includeIgnored === undefined
+        : (value.mode === 'literal' || value.mode === 'regex') && typeof value.includeIgnored === 'boolean'
+          && (value.glob === undefined || validText(value.glob)))
+    case 'edit_file': return typeof value.diff === 'string'
+      && (value.mode === 'create' || value.mode === 'update' || value.mode === 'replace')
     case 'run_command': return validText(value.command) && (value.shell === 'powershell' || value.shell === 'sh')
     default: return false
   }
@@ -236,6 +248,11 @@ function isAgentTool(value: unknown): boolean {
 
 export function isAgentActivity(value: unknown): value is AgentActivity {
   if (!isRecord(value) || !validText(value.id) || !validText(value.runId) || !validText(value.afterMessageId)) return false
+  if (value.kind === 'question') {
+    if (!isAgentQuestions(value.questions) || value.approval !== undefined || value.tool !== undefined) return false
+    if (value.status === 'answered') return isAgentAnswers(value.answers) && answersMatchQuestions(value.questions, value.answers)
+    return (value.status === 'pending' || value.status === 'expired') && value.answers === undefined
+  }
   if (value.kind === 'thinking') return typeof value.summary === 'string'
     && ['running', 'completed', 'interrupted'].includes(value.status as string)
   return value.kind === 'tool' && isAgentTool(value.tool)
@@ -299,9 +316,9 @@ export function successResult(result: unknown) {
   return { ok: true, result }
 }
 
-export function createPeer(socket: Socket) {
+export function createPeer(socket: Socket, handshakeTimeout = socketTimeout) {
   socket.on('error', () => undefined)
-  socket.setTimeout(socketTimeout, () => socket.destroy())
+  socket.setTimeout(handshakeTimeout, () => socket.destroy())
   const chunks = socket[Symbol.asyncIterator]()
   const empty = Buffer.alloc(0)
   let pending = empty

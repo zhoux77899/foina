@@ -3,6 +3,8 @@ import { lstat, open, realpath } from 'node:fs/promises'
 import { basename, dirname, isAbsolute, parse, relative, resolve, sep } from 'node:path'
 import { AgentToolError, fileError } from './agent-tool-result'
 
+export const maxFileBytes = 1024 * 1024
+
 export interface AgentFileTarget {
   path: string
   external: boolean

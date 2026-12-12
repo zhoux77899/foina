@@ -1,5 +1,7 @@
 # Review Run completion and use project scope for native tools
 
+[ADR 0005](0005-extend-file-tools-and-ask-questions-during-a-run.md) extends this policy to file discovery, filtered searches, fragment edits, and questions during a Run.
+
 Foina's Runtime builds a Run's first model request from its own system instructions, workspace context, the user's request, and structured tool declarations. Repository rules and Skills belong in the user-level context. The Runtime loads them at the start of each Run and keeps the user's original message in Session storage. Provider adapters serialize the common request for each model protocol.
 
 The Runtime treats a normal, nonempty response without tool calls as a candidate for completion. It asks the selected model for a tool-free review of the candidate and the available evidence. The review can confirm completion, ask the agent to continue in the same Run, or confirm a handoff that explains what the user needs to provide. A review has a 30-second timeout. The Runtime limits neither the number of tool rounds and calls nor the number of review continuations. Empty and truncated working responses share one recovery attempt. Tool calls from a truncated response are discarded. The Runtime records visible replies, tool activity, and the terminal outcome. Review requests and verdicts stay outside Session history.

@@ -1,7 +1,11 @@
 import { randomUUID } from 'node:crypto'
-import type { AgentSkills, AgentThinkingActivity, AgentToolActivity, ApprovalDecision, ApprovalResult } from './agent'
+import type {
+  AgentAnswer, AgentQuestionActivity, AgentSkills, AgentThinkingActivity, AgentToolActivity,
+  ApprovalDecision, ApprovalResult, QuestionResult,
+} from './agent'
 import type { AgentModelMessage, AgentModelOutput, AgentToolCall } from './agent-model'
 import { agentInstructions, agentRequest } from './agent-prompt'
+import { answersMatchQuestions, isAgentAnswers, questionBatch, questionResultText, questionToolDefinition } from './agent-questions'
 import { AgentToolError, agentToolDefinitions, discoverAgentSkills, prepareAgentTool, type AgentSkill } from './agent-tools'
 import { reviewCompletion } from './completion-review'
 import {
@@ -10,10 +14,12 @@ import {
 } from './conversation'
 import type { openConversationStore } from './conversation-store'
 import { loadProjectRules, resolveProjectContext, type ProjectContext } from './project-context'
+import { RuntimeError } from './protocol'
 import { canonicalWorkspace } from './sessions'
 
 type Store = ReturnType<typeof openConversationStore>
 type Listener = (event: ConversationEvent) => void
+type PendingInput<T> = (sessionId: string, value: T) => boolean
 
 const titleTimeout = 20_000
 const titlePrompt = 'Write a short title for this conversation opening. Return only the title on one line.'
@@ -38,9 +44,8 @@ export function createRunService(store: Store, models: ModelService, {
   const listeners = new Map<string, Set<Listener>>()
   const active = new Map<string, AbortController>()
   const executions = new Map<string, { sessionId: string; finished: Promise<unknown> }>()
-  const approvals = new Map<string, {
-    sessionId: string; activity: AgentToolActivity; resolve: (decision: ApprovalDecision) => void
-  }>()
+  const approvals = new Map<string, PendingInput<ApprovalDecision>>()
+  const questions = new Map<string, PendingInput<AgentAnswer[]>>()
   const stopping = new AbortController()
   let submissionOrder = 0
   let recentSuccessfulStart = 0
@@ -60,24 +65,33 @@ export function createRunService(store: Store, models: ModelService, {
     return events !== undefined
   }
 
-  function waitForApproval(sessionId: string, activity: AgentToolActivity, signal: AbortSignal): Promise<ApprovalDecision> {
+  function waitForInput<T, R>(
+    sessionId: string, activity: AgentToolActivity | AgentQuestionActivity, signal: AbortSignal,
+    pending: Map<string, PendingInput<T>>, record: (value: T) => { event: ConversationEvent | undefined; result: R },
+  ): Promise<R> {
     signal.throwIfAborted()
     return new Promise((resolve, reject) => {
       function stop() {
-        approvals.delete(activity.id)
+        pending.delete(activity.id)
         reject(signal.reason)
       }
       signal.addEventListener('abort', stop, { once: true })
-      approvals.set(activity.id, { sessionId, activity, resolve: (decision) => {
+      pending.set(activity.id, (targetSession, value) => {
+        if (targetSession !== sessionId) return false
+        const { event, result } = record(value)
+        if (!event) return false
+        pending.delete(activity.id)
         signal.removeEventListener('abort', stop)
-        resolve(decision)
-      } })
+        resolve(result)
+        publish(sessionId, event)
+        return true
+      })
       try {
         const event = store.activity(sessionId, activity)
-        if (!event) throw new Error('Run ended before requesting approval')
+        if (!event) throw new Error('Run ended before requesting input')
         publish(sessionId, event)
       } catch (error) {
-        approvals.delete(activity.id)
+        pending.delete(activity.id)
         signal.removeEventListener('abort', stop)
         reject(error)
       }
@@ -104,8 +118,12 @@ export function createRunService(store: Store, models: ModelService, {
       activity = { ...activity, tool: prepared.details, status: 'pending', approval: prepared.approvalRequired ? 'user' : 'automatic' }
       if (!prepared.approvalRequired) {
         publish(sessionId, store.activity(sessionId, { ...activity, status: 'running' }))
-      } else if (await waitForApproval(sessionId, activity, signal) === 'deny') {
-        return result('The user denied this tool call.', true)
+      } else {
+        const decision = await waitForInput(sessionId, activity, signal, approvals, (value) => ({
+          event: store.activity(sessionId, { ...activity, status: value === 'approve' ? 'running' : 'denied' }),
+          result: value,
+        }))
+        if (decision === 'deny') return result('The user denied this tool call.', true)
       }
       signal.throwIfAborted()
       const finished = prepared.execute(signal)
@@ -255,11 +273,35 @@ export function createRunService(store: Store, models: ModelService, {
 
         if (stopReason === 'tool-use' && turn.calls.length) {
           const results: AgentModelMessage[] = []
-          for (const call of turn.calls) {
-            results.push(await runTool(sessionId, project, run, assistantId, call, skills, signal))
+          const batch = questionBatch(turn.calls)
+          if (batch) {
+            const [call] = turn.calls
+            const activity: AgentQuestionActivity = {
+              id: randomUUID(), runId: run.id, afterMessageId: assistantId, kind: 'question', questions: batch, status: 'pending',
+            }
+            const response = await waitForInput(sessionId, activity, signal, questions, (answers) => {
+              if (!isAgentAnswers(answers) || !answersMatchQuestions(batch, answers)) throw new RuntimeError('invalid-request')
+              const result: AgentModelMessage = {
+                role: 'tool', callId: call.id, name: call.name, activityId: activity.id,
+                text: questionResultText(batch, answers), isError: false,
+              }
+              const event = store.answerQuestion(sessionId, { ...activity, status: 'answered', answers }, [...transcript, turn, result])
+              return { event, result }
+            })
+            signal.throwIfAborted()
+            results.push(response)
+          } else {
+            // A mixed turn was planned without the user's answers. Reject every call before preparing any of them.
+            const invalidBatch = turn.calls.some((call) => call.name === questionToolDefinition.name)
+            for (const call of turn.calls) {
+              const input = invalidBatch ? { ...call, invalid: true } : call
+              const result = await runTool(sessionId, project, run, assistantId, input, skills, signal)
+              if (invalidBatch) result.text += ' Send ask_question alone with one to four valid questions.'
+              results.push(result)
+            }
           }
           transcript.push(turn, ...results)
-          store.saveTranscript(sessionId, run.id, transcript)
+          if (!batch) store.saveTranscript(sessionId, run.id, transcript)
           messages.push(turn, ...results)
         } else if (stopReason !== 'stop' || !turn.text.trim() || turn.calls.length) {
           if (recovered) {
@@ -376,14 +418,10 @@ export function createRunService(store: Store, models: ModelService, {
       return canceled
     },
     answerApproval(sessionId: string, activityId: string, decision: ApprovalDecision): ApprovalResult {
-      const request = approvals.get(activityId)
-      if (!request || request.sessionId !== sessionId) return { status: 'stale' }
-      const event = store.activity(sessionId, { ...request.activity, status: decision === 'approve' ? 'running' : 'denied' })
-      if (!event) return { status: 'stale' }
-      approvals.delete(activityId)
-      publish(sessionId, event)
-      request.resolve(decision)
-      return { status: 'accepted' }
+      return { status: approvals.get(activityId)?.(sessionId, decision) ? 'accepted' : 'stale' }
+    },
+    answerQuestion(sessionId: string, activityId: string, answers: AgentAnswer[]): QuestionResult {
+      return { status: questions.get(activityId)?.(sessionId, answers) ? 'accepted' : 'stale' }
     },
     output: store.output,
     async skills(workspacePath: string): Promise<AgentSkills> {

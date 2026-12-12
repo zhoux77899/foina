@@ -182,7 +182,7 @@ test('runs approved tools in order and restores their results without executing 
   assert.equal((await observer.readConversation(sessionId)).messages.at(-1).text, 'Recovered the approved original.');
 });
 
-test('keeps working after four completion reviews and verifies a repaired project in one Run', { timeout: 45_000 }, async (t) => {
+test('discovers, asks, edits and verifies a repair after four completion reviews in one Run', { timeout: 55_000 }, async (t) => {
   const directory = await mkdtemp(join(tmpdir(), 'foina-review-runtime-'));
   const runtime = createRuntimeFixture(join(directory, 'runtime'));
   const project = join(directory, 'project');
@@ -190,24 +190,34 @@ test('keeps working after four completion reviews and verifies a repaired projec
   const workspacePath = await realpath(project);
   const stateFile = join(workspacePath, 'state.txt');
   const ruleFile = join(workspacePath, 'AGENTS.md');
-  await writeFile(stateFile, 'original');
+  await writeFile(stateFile, 'state=original');
+  await writeFile(join(workspacePath, 'ignored.txt'), 'state=ignored');
+  await writeFile(join(workspacePath, '.gitignore'), 'ignored.txt\n');
   await writeFile(ruleFile, 'Use the verification check. FIRST_RULE_MARKER');
 
   const command = process.platform === 'win32'
-    ? "if ((Get-Content -Raw -LiteralPath state.txt) -eq 'fixed') { Write-Output 'check passed' } else { Write-Output 'check failed'; exit 7 }"
-    : "if [ \"$(cat state.txt)\" = fixed ]; then printf 'check passed\\n'; else printf 'check failed\\n'; exit 7; fi";
+    ? "if ((Get-Content -Raw -LiteralPath state.txt) -eq 'state=fixed') { Write-Output 'check passed' } else { Write-Output 'check failed'; exit 7 }"
+    : "if [ \"$(cat state.txt)\" = state=fixed ]; then printf 'check passed\\n'; else printf 'check failed\\n'; exit 7; fi";
   const request = 'Update the state and verify it';
   const blockedRequest = 'Use the missing setting';
   const handoff = 'I checked for the setting and found it missing. Please tell me its value before I continue.';
+  const questions = [
+    { question: 'Which state?', options: [{ label: 'original' }, { label: 'fixed', recommended: true }] },
+    { question: 'Any extra checks?' },
+  ];
+  const answers = [{ selected: [1] }, { skipped: true }];
   const replies = [
     'Ready to finish before doing any work.',
-    [['read_file', { path: 'state.txt' }]],
-    [['edit_file', { path: 'state.txt', oldText: 'original', newText: 'broken' }]],
+    [['glob_files', { pattern: '**/*.txt' }]],
+    (path) => [['search_files', { mode: 'regex', query: '^state=[a-z]+$', glob: path }]],
+    (match) => [['read_file', { path: match.split(':')[0] }]],
+    [['ask_question', { questions }]],
+    [['edit_file', { path: 'state.txt', mode: 'replace', oldText: 'original', newText: 'broken' }]],
     [['run_command', { command }]],
     'The check failed. I could stop here.',
     'I found the invalid state.',
     'I have identified how to repair it.',
-    [['edit_file', { path: 'state.txt', oldText: 'broken', newText: 'fixed' }]],
+    [['edit_file', { path: 'state.txt', mode: 'replace', oldText: 'broken', newText: 'fixed' }]],
     [['run_command', { command }]],
     'I repaired the state and the check passed.',
   ];
@@ -225,7 +235,9 @@ test('keeps working after four completion reviews and verifies a repaired projec
     }
     const prompt = originalRequest(last);
     if (prompt === blockedRequest) return handoff;
-    return replies[turn++] ?? 'Unexpected work request.';
+    if (prompt === 'Leave a question open') return [['ask_question', { questions }]];
+    const reply = replies[turn++];
+    return typeof reply === 'function' ? reply(last) : reply ?? 'Unexpected work request.';
   });
   t.after(async () => {
     try {
@@ -246,13 +258,27 @@ test('keeps working after four completion reviews and verifies a repaired projec
   const { id: sessionId } = await client.createSession(workspacePath, 'Completion review');
   const opened = await client.submitPrompt({ sessionId, requestId: 'review-and-repair', text: request, model });
   assert.equal(opened.status, 'accepted');
+  const pendingQuestion = () => waitFor(observer, sessionId, t.signal, (update) => {
+    const activities = update.type === 'snapshot' ? update.snapshot.activities : update.type === 'activity' ? [update.activity] : [];
+    return activities.find((item) => item.kind === 'question' && item.status === 'pending');
+  });
+  const question = await pendingQuestion();
+  assert.deepEqual(question.questions, questions);
+  assert.deepEqual((await client.readConversation(sessionId)).activities.at(-1), question);
+  assert.equal(await readFile(stateFile, 'utf8'), 'state=original');
+  assert.deepEqual(await client.answerAgentApproval(sessionId, question.id, 'approve'), { status: 'stale' });
+  await assert.rejects(client.answerAgentQuestion(sessionId, question.id, [{ selected: [5] }, { skipped: true }]), {
+    code: 'invalid-request',
+  });
+  const decisions = await Promise.all([client, observer].map((source) => source.answerAgentQuestion(sessionId, question.id, answers)));
+  assert.deepEqual(decisions.map(({ status }) => status).sort(), ['accepted', 'stale']);
   const initialCheck = await pending(observer, sessionId, t.signal, 'run_command');
-  assert.equal(await readFile(stateFile, 'utf8'), 'broken');
+  assert.equal(await readFile(stateFile, 'utf8'), 'state=broken');
   assert.equal(await observer.agentOutput(sessionId, initialCheck.id), null);
   assert.deepEqual(await client.answerAgentApproval(sessionId, initialCheck.id, 'approve'), { status: 'accepted' });
   const finalCheck = await pending(client, sessionId, t.signal, 'run_command');
   assert.notEqual(finalCheck.id, initialCheck.id);
-  assert.equal(await readFile(stateFile, 'utf8'), 'fixed');
+  assert.equal(await readFile(stateFile, 'utf8'), 'state=fixed');
   assert.equal(await observer.agentOutput(sessionId, finalCheck.id), null);
   assert.deepEqual(await observer.answerAgentApproval(sessionId, finalCheck.id, 'approve'), { status: 'accepted' });
 
@@ -261,18 +287,34 @@ test('keeps working after four completion reviews and verifies a repaired projec
   assert.deepEqual(snapshot.runs.map(({ id, status }) => [id, status]), [[opened.run.id, 'completed']]);
   assert.deepEqual(snapshot.messages.filter(({ role }) => role === 'user').map(({ text }) => text), [request]);
   assert.equal(snapshot.messages.at(-1).text, 'I repaired the state and the check passed.');
+  assert.deepEqual(snapshot.activities.map((item) => item.tool?.action ?? item.kind), [
+    'glob_files', 'search_files', 'read_file', 'question', 'edit_file', 'run_command', 'edit_file', 'run_command',
+  ]);
   assert.deepEqual(snapshot.activities.map(({ approval, status }) => [approval, status]), [
-    ['automatic', 'succeeded'], ['automatic', 'succeeded'], ['user', 'failed'],
+    ['automatic', 'succeeded'], ['automatic', 'succeeded'], ['automatic', 'succeeded'], [undefined, 'answered'],
+    ['automatic', 'succeeded'], ['user', 'failed'],
     ['automatic', 'succeeded'], ['user', 'succeeded'],
   ]);
+  const [glob, search, read, answered, edit] = snapshot.activities;
+  assert.equal((await observer.agentOutput(sessionId, glob.id)).text, 'state.txt');
+  assert.equal((await observer.agentOutput(sessionId, search.id)).text, 'state.txt:1: state=original');
+  assert.equal((await observer.agentOutput(sessionId, read.id)).text, 'state=original');
+  assert.deepEqual(answered.answers, answers);
+  assert.equal(edit.tool.mode, 'replace');
+  assert.doesNotMatch(edit.tool.diff, /state=/);
   assert.equal((await observer.agentOutput(sessionId, initialCheck.id)).exitCode, 7);
   assert.match((await observer.agentOutput(sessionId, finalCheck.id)).text, /check passed/);
   assert.equal(JSON.stringify(snapshot).includes('PRIVATE_REVIEW_MARKER'), false);
   const checks = provider.requests.filter(({ messages }) => isCompletionReview(messages));
   assert.equal(checks.length, 5);
   assert.ok(checks.every(({ tools }) => tools === undefined));
+  const answeredText = JSON.parse(checks.at(-1).messages.at(-1).content).evidence.answers[0].text;
+  assert.deepEqual(JSON.parse(answeredText), [
+    { question: 'Which state?', selected: ['fixed'] }, { question: 'Any extra checks?', skipped: true },
+  ]);
   const workRequests = provider.requests.filter(({ messages }) => !isCompletionReview(messages));
   assert.equal(workRequests.length, replies.length);
+  assert.equal(workRequests[5].messages.at(-1).content, answeredText);
   assert.ok(workRequests.every(({ messages }) => JSON.stringify(messages).split('FIRST_RULE_MARKER').length === 2));
 
   await writeFile(ruleFile, 'Use the latest instructions. SECOND_RULE_MARKER');
@@ -285,9 +327,20 @@ test('keeps working after four completion reviews and verifies a repaired projec
   const latestWork = provider.requests.filter(({ messages }) => !isCompletionReview(messages)).at(-1);
   assert.match(JSON.stringify(latestWork.messages), /SECOND_RULE_MARKER/);
   assert.doesNotMatch(JSON.stringify(latestWork.messages), /FIRST_RULE_MARKER|PRIVATE_REVIEW_MARKER/);
+  const paused = await client.submitPrompt({ sessionId, requestId: 'pause', text: 'Leave a question open' });
+  const unanswered = await pendingQuestion();
+  const count = provider.requests.length;
   await runtime.stop();
   await client.connect();
   const restored = await observer.readConversation(sessionId);
-  assert.equal(restored.runs.at(-1).endReason, 'blocked');
-  assert.equal(restored.messages.at(-1).text, handoff);
+  assert.equal(restored.runs.at(-2).endReason, 'blocked');
+  assert.equal(restored.messages.at(-3).text, handoff);
+  assert.equal(restored.runs.at(-1).id, paused.run.id);
+  assert.equal(restored.runs.at(-1).status, 'interrupted');
+  assert.equal(restored.activities.at(-1).status, 'expired');
+  assert.deepEqual(restored.activities.find(({ id }) => id === answered.id), answered);
+  assert.deepEqual(await client.answerAgentQuestion(sessionId, unanswered.id, answers), { status: 'stale' });
+  assert.equal((await observer.agentOutput(sessionId, read.id)).text, 'state=original');
+  assert.equal(await readFile(stateFile, 'utf8'), 'state=fixed');
+  assert.equal(provider.requests.length, count);
 });
