@@ -60,7 +60,8 @@ test.each(externalTools)('external %s accesses contents only after approval of t
     },
     setRecentModel: async () => {},
   }
-  const runs = createRunService(openConversationStore(sessions), models)
+  const store = openConversationStore(sessions)
+  const runs = createRunService(store, models)
 
   async function expectUntouched(sessionId: string, activityId: string) {
     expect(externalReads()).toEqual([])
@@ -94,6 +95,10 @@ test.each(externalTools)('external %s accesses contents only after approval of t
     const deniedCall = await until(sessionId, (snapshot) => snapshot.activities.find(({ status }) => status === 'pending'))
     expect(deniedCall).toMatchObject({ kind: 'tool', approval: 'user', tool: { action: name, path: args.path, external: true } })
     expect(JSON.stringify(deniedCall)).not.toContain(original)
+    expect(runs.answerApproval('another-session', deniedCall.id, 'approve')).toEqual({ status: 'stale' })
+    // @ts-expect-error Exercise the execution boundary without the transport's validation.
+    expect(() => runs.answerApproval(sessionId, deniedCall.id, 'invalid')).toThrow('invalid-request')
+    expect(store.snapshot(sessionId).activities).toContainEqual(deniedCall)
     await expectUntouched(sessionId, deniedCall.id)
     expect(runs.answerApproval(sessionId, deniedCall.id, 'deny')).toEqual({ status: 'accepted' })
     await until(sessionId, (snapshot) => snapshot.runs.find(({ id, status }) => id === declined.run.id && status === 'completed'))

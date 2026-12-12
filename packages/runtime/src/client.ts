@@ -11,7 +11,7 @@ import type {
 import {
   commandSocketTimeout, conversationProtocolVersion, createPeer, isAgentActivity, isAgentSkills, isAgentToolOutput,
   isAnswerResult, isConversationEvent, isConversationMessage, isErrorCode, isIdentity,
-  isModelCommandResult, isModelRef, isRecord, isRun, isSecret, isSequence, isSession, isSubmitResult, matchesProof,
+  isModelCommandResult, isModelRef, isRecord, isRun, isSecret, isSequence, isSession, isSessionCommand, isSubmitResult, matchesProof,
   newSecret, proof, protocolVersion, RuntimeError, sessionSocketTimeout, type Command, type RuntimeIdentity, type Session,
 } from './protocol'
 
@@ -86,7 +86,7 @@ function readRuntimeIdentity(value: unknown): RuntimeIdentity {
 }
 
 async function authenticate(socket: Socket, token: string, request: Command) {
-  const peer = createPeer(socket, 'sessionId' in request ? sessionSocketTimeout : undefined)
+  const peer = createPeer(socket, isSessionCommand(request) ? sessionSocketTimeout : undefined)
   const nonce = newSecret()
   await peer.send({ version: protocolVersion, nonce })
   const challenge = await peer.read()

@@ -278,7 +278,11 @@ async function createConversationProvider(t, externalReadme = "README.md") {
       } else if (messages.at(-1).role === "tool") {
         reply.delta(prompt.includes("Choose a format") ? "Preferences received."
           : prompt.includes("immutable-read-marker") ? "I received the README."
-          : prompt.includes("project-note-marker") ? "I received the note." : "The request was denied.");
+          : prompt.includes("project-note-marker") ? "I received the note."
+          : prompt.includes("Foina tool error: not-found.") ? "The README is missing."
+          : prompt.includes("The user denied this tool call.") ? "The request was denied."
+          : prompt.includes("File updated.") ? "I updated the file."
+          : "Unexpected tool result.");
         reply.finish();
       } else {
         reply.delta("Unexpected prompt");
@@ -693,6 +697,21 @@ test("discovers project skills and distinguishes approvals, automatic tools, and
   await expect(tools.last().getByRole("status")).toHaveText("Automatic · Completed");
   await expect(window.getByText("I received the note.", { exact: true })).toBeVisible();
   await expect(send).toBeVisible();
+
+  await rm(readme);
+  await prompt.fill("Request the external README again");
+  await prompt.press(sendPrompt);
+  await expect(tools).toHaveCount(4);
+  await expect(tools.last()).toHaveAttribute("data-status", "pending");
+  await tools.last().getByRole("button", { name: "Approve once" }).press("Enter");
+  await expect(tools.last()).toHaveAttribute("data-status", "failed");
+  await expect(tools.last()).toContainText("The target does not exist.");
+  await expect(window.getByText("The README is missing.", { exact: true })).toBeVisible();
+  await expect(send).toBeVisible();
+  const snapshot = await observer.readConversation(session.id);
+  assert.equal(snapshot.activities.at(-1).failure, "not-found");
+  assert.equal(snapshot.messages.at(-1).runId, snapshot.activities.at(-1).runId);
+  assert.equal(snapshot.messages.at(-1).text, "The README is missing.");
 
   await prompt.fill("Check the blocked case");
   await prompt.press(sendPrompt);

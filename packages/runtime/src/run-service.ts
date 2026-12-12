@@ -14,7 +14,7 @@ import {
 } from './conversation'
 import type { openConversationStore } from './conversation-store'
 import { loadProjectRules, resolveProjectContext, type ProjectContext } from './project-context'
-import { RuntimeError } from './protocol'
+import { isApprovalDecision, RuntimeError } from './protocol'
 import { canonicalWorkspace } from './sessions'
 
 type Store = ReturnType<typeof openConversationStore>
@@ -123,7 +123,7 @@ export function createRunService(store: Store, models: ModelService, {
           event: store.activity(sessionId, { ...activity, status: value === 'approve' ? 'running' : 'denied' }),
           result: value,
         }))
-        if (decision === 'deny') return result('The user denied this tool call.', true)
+        if (decision !== 'approve') return result('The user denied this tool call.', true)
       }
       signal.throwIfAborted()
       const finished = prepared.execute(signal)
@@ -418,6 +418,7 @@ export function createRunService(store: Store, models: ModelService, {
       return canceled
     },
     answerApproval(sessionId: string, activityId: string, decision: ApprovalDecision): ApprovalResult {
+      if (!isApprovalDecision(decision)) throw new RuntimeError('invalid-request')
       return { status: approvals.get(activityId)?.(sessionId, decision) ? 'accepted' : 'stale' }
     },
     answerQuestion(sessionId: string, activityId: string, answers: AgentAnswer[]): QuestionResult {

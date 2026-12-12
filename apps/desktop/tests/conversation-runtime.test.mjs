@@ -233,12 +233,13 @@ test('deduplicates drafts, preserves partial output, and recovers an interrupted
   assert.equal(largeSnapshot.messages.at(-1).text.length, 4 * 1024 * 1024 + 32);
 });
 
-test('checks the conversation version and waits for a busy Runtime during a Session', { timeout: 20_000 }, async (t) => {
+test('checks the conversation version and waits for a busy Runtime during a Session', { timeout: 30_000 }, async (t) => {
   const directory = await mkdtemp(join(tmpdir(), 'foina-runtime-capability-'));
   const runtime = createRuntimeFixture(join(directory, 'runtime'));
   const endpoint = process.platform === 'win32' ? `\\\\.\\pipe\\foina-runtime-${randomUUID()}` : join(directory, 'runtime.sock');
   const token = 'a'.repeat(64);
   const nonce = 'b'.repeat(64);
+  const session = { id: 'session', workspacePath: directory, title: 'Session', createdAt: new Date().toISOString() };
   let conversationVersion;
   let delayChallenge = false;
   const received = [];
@@ -257,9 +258,10 @@ test('checks the conversation version and waits for a busy Runtime during a Sess
       const [body] = await request;
       const { command } = JSON.parse(body).request;
       received.push(command);
-      if (command === 'answer-agent-question') await delay(2300);
+      if (command === 'open-session' || command === 'answer-agent-question') await delay(2300);
       const result = command === 'identity'
-        ? { id: 'fixture-runtime', pid: process.pid, conversationVersion } : { status: 'stale' };
+        ? { id: 'fixture-runtime', pid: process.pid, conversationVersion }
+        : command === 'open-session' ? session : { status: 'stale' };
       socket.end(`${JSON.stringify({ ok: true, result })}\n`);
     })().catch(() => socket.destroy());
   });
@@ -288,8 +290,13 @@ test('checks the conversation version and waits for a busy Runtime during a Sess
   conversationVersion = 4;
   await runtime.observer.connect();
   delayChallenge = true;
-  assert.deepEqual(await runtime.observer.answerAgentApproval('session', 'activity', 'approve'), { status: 'stale' });
+  // The desktop verifies the Session's workspace before forwarding a decision.
+  const opened = await runtime.observer.openSession(session.id);
+  assert.deepEqual(opened, session);
+  assert.deepEqual(await runtime.observer.answerAgentApproval(opened.id, 'activity', 'approve'), { status: 'stale' });
   delayChallenge = false;
-  assert.deepEqual(await runtime.observer.answerAgentQuestion('session', 'question', [{ skipped: true }]), { status: 'stale' });
-  assert.deepEqual(received, ['identity', 'identity', 'identity', 'identity', 'answer-agent-approval', 'answer-agent-question']);
+  assert.deepEqual(await runtime.observer.answerAgentQuestion(opened.id, 'question', [{ skipped: true }]), { status: 'stale' });
+  assert.deepEqual(received, [
+    'identity', 'identity', 'identity', 'identity', 'open-session', 'answer-agent-approval', 'answer-agent-question',
+  ]);
 });

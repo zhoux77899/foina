@@ -64,10 +64,15 @@ export function validText(value: unknown): value is string {
   return typeof value === 'string' && value.trim().length > 0 && !value.includes('\0')
 }
 
+export function isSessionCommand(command: Command): boolean {
+  // The desktop checks workspace ownership with open-session before sending a decision.
+  return command.command === 'open-session' || 'sessionId' in command
+}
+
 export function commandSocketTimeout(command: Command): number {
   if (command.command === 'observe-conversation') return 0
   if (command.command === 'model') return 45_000
-  if ('sessionId' in command || command.command === 'submit-prompt' || command.command === 'agent-skills') {
+  if (isSessionCommand(command) || command.command === 'submit-prompt' || command.command === 'agent-skills') {
     return sessionSocketTimeout
   }
   return socketTimeout
