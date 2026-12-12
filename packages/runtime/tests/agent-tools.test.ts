@@ -149,6 +149,16 @@ test('shows the proposed diff without writing and verifies the old content befor
   expect(await readFile(join(workspace, 'new.txt'), 'utf8')).toBe('New text\n')
 })
 
+test.skipIf(process.platform === 'win32')('whole-file updates preserve existing permission bits', async () => {
+  const { workspace, tool } = await fixture()
+  const path = join(workspace, 'script.sh')
+  await writeFile(path, 'before')
+  await chmod(path, 0o775)
+  const update = await tool('edit_file', { path, oldText: 'before', newText: 'after' })
+  await update.execute(signal)
+  expect((await stat(path)).mode & 0o777).toBe(0o775)
+})
+
 test('previews both complete fragments and replaces the exact approved text literally', async () => {
   const { outside, tool } = await fixture()
   const path = join(outside, 'source.txt')
@@ -334,6 +344,28 @@ test('preserves command quoting, starts on execution, and reports a nonzero exit
   expect(output.exitCode).toBe(7)
   expect(output.text.trim()).toBe('A & B')
   expect(await readFile(marker, 'utf8')).toBe('A & B')
+}, 15_000)
+
+test.skipIf(process.platform !== 'win32')('PowerShell reports the final native exit code before a trailing comment', async () => {
+  const { tool } = await fixture()
+  const command = "param()\n& $env:ComSpec /d /c 'exit 23' # No explicit PowerShell exit"
+  const prepared = await tool('run_command', { command })
+  expect((await prepared.execute(signal)).exitCode).toBe(23)
+}, 15_000)
+
+test.skipIf(process.platform !== 'win32')('PowerShell reports a failed cmdlet without an explicit exit', async () => {
+  const { tool } = await fixture()
+  const prepared = await tool('run_command', { command: "Get-Content -LiteralPath 'missing.txt'" })
+  expect((await prepared.execute(signal)).exitCode).toBe(1)
+}, 15_000)
+
+test.skipIf(process.platform !== 'win32')('PowerShell honors a successful last command after a native failure', async () => {
+  const { tool } = await fixture()
+  const command = "& $env:ComSpec /d /c 'exit 23'\nWrite-Output 'A & B'"
+  const prepared = await tool('run_command', { command })
+  const output = await prepared.execute(signal)
+  expect(output.exitCode).toBe(0)
+  expect(output.text.trim()).toBe('A & B')
 }, 15_000)
 
 test('stops a running command on cancellation', async () => {

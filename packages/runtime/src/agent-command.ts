@@ -40,11 +40,19 @@ export function executeAgentCommand(command: string, cwd: string, signal: AbortS
   signal.throwIfAborted()
   const windows = agentShell === 'powershell'
   const executable = windows ? windowsSystemExecutable('WindowsPowerShell/v1.0/powershell.exe') : '/bin/sh'
+  // Check $? inside the script block. Invoking the block can hide its last command's failure.
+  const scriptBlock = [
+    command,
+    'if (-not $?) {',
+    '  if ($LASTEXITCODE) { exit $LASTEXITCODE }',
+    '  exit 1',
+    '}',
+  ].join('\n')
   const powerShellScript = [
     '[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)',
     '$OutputEncoding = [Console]::OutputEncoding',
     "$ProgressPreference = 'SilentlyContinue'",
-    `& ([ScriptBlock]::Create([System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${Buffer.from(command, 'utf8').toString('base64')}'))))`,
+    `& ([ScriptBlock]::Create([System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${Buffer.from(scriptBlock, 'utf8').toString('base64')}'))))`,
   ].join('\n')
   const args = windows
     ? ['-NoLogo', '-NoProfile', '-NonInteractive', '-OutputFormat', 'Text', '-EncodedCommand',

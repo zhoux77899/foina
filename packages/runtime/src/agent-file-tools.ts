@@ -163,7 +163,7 @@ async function replaceAgentFile(
       signal.throwIfAborted()
       await handle.writeFile(contents, 'utf8')
       // Creating the temporary file can mask permission bits via umask.
-      if (replace && process.platform !== 'win32') await handle.chmod(mode)
+      if (current && process.platform !== 'win32') await handle.chmod(mode)
     } finally {
       await handle.close()
     }
