@@ -1,7 +1,9 @@
 import type { AppLanguage, PreferencesFailure, WorkspaceOpenFailure } from "../shared/desktop";
+import { agentCatalog, type AgentMessages } from "./agent-messages";
 import { conversationCatalog, type ConversationMessages } from "./conversation-messages";
 
 export interface Messages extends ConversationMessages {
+  agent: AgentMessages;
   brand: string;
   projects: string;
   add: string;
@@ -37,6 +39,7 @@ export interface Messages extends ConversationMessages {
 export const catalogs: Record<AppLanguage, Messages> = {
   en: {
     ...conversationCatalog.en,
+    agent: agentCatalog.en,
     brand: "Foina",
     projects: "Projects",
     add: "Add project",
@@ -79,6 +82,7 @@ export const catalogs: Record<AppLanguage, Messages> = {
   },
   "zh-Hans": {
     ...conversationCatalog["zh-Hans"],
+    agent: agentCatalog["zh-Hans"],
     brand: "Foina",
     projects: "项目",
     add: "添加项目",

@@ -10,6 +10,9 @@
   },
   "dependencies": {
     "@earendil-works/pi-ai": "1.8.0",
-    "jose": "6.2.19"
+    "ignore": "7.0.17",
+    "jose": "6.2.19",
+    "re2js": "2.11.0",
+    "yaml": "^2.9.1"
   }
 }

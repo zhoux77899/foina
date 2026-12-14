@@ -1,13 +1,18 @@
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
 import type { Socket } from 'node:net'
+import type { AgentActivity, AgentAnswer, AgentSkills, AgentToolOutput, ApprovalDecision, ApprovalResult, QuestionResult } from './agent'
+import { answersMatchQuestions, isAgentAnswers, isAgentQuestions } from './agent-questions'
 import type {
   ConversationEvent, ConversationMessage, ModelCommand, ModelCommandResult, ModelConfiguration,
-  ModelFailure, ModelOption, ModelProtocol, ModelRef, Run, SubmitPrompt, SubmitResult,
+  ModelFailure, ModelOption, ModelProtocol, ModelRef, Run, RunEndReason, SubmitPrompt, SubmitResult,
 } from './conversation'
 
 export const protocolVersion = 1
-export const conversationProtocolVersion = 1
+export const conversationProtocolVersion = 4
 export const socketTimeout = 2_000
+// Starting an approved process on Windows can block the Runtime past the
+// discovery timeout. Allow Session exchanges to finish without retrying decisions.
+export const sessionSocketTimeout = 10_000
 const frameLimit = 8 * 1024 * 1024
 
 export interface Session {
@@ -42,6 +47,10 @@ export type Command =
   | { command: 'submit-prompt'; input: SubmitPrompt }
   | { command: 'observe-conversation'; sessionId: string }
   | { command: 'cancel-run'; sessionId: string; runId: string }
+  | { command: 'answer-agent-approval'; sessionId: string; activityId: string; decision: ApprovalDecision }
+  | { command: 'answer-agent-question'; sessionId: string; activityId: string; answers: AgentAnswer[] }
+  | { command: 'agent-output'; sessionId: string; activityId: string }
+  | { command: 'agent-skills'; workspacePath: string }
   | { command: 'set-session-model'; sessionId: string; model: ModelRef }
   | { command: 'model'; input: ModelCommand }
 
@@ -55,10 +64,17 @@ export function validText(value: unknown): value is string {
   return typeof value === 'string' && value.trim().length > 0 && !value.includes('\0')
 }
 
+export function isSessionCommand(command: Command): boolean {
+  // The desktop checks workspace ownership with open-session before sending a decision.
+  return command.command === 'open-session' || 'sessionId' in command
+}
+
 export function commandSocketTimeout(command: Command): number {
   if (command.command === 'observe-conversation') return 0
   if (command.command === 'model') return 45_000
-  if (command.command === 'submit-prompt') return 10_000
+  if (isSessionCommand(command) || command.command === 'submit-prompt' || command.command === 'agent-skills') {
+    return sessionSocketTimeout
+  }
   return socketTimeout
 }
 
@@ -175,10 +191,16 @@ export function modelRef({ connectionId, modelId }: ModelRef): ModelRef {
   return { connectionId, modelId }
 }
 
+export function isRunEndReason(value: unknown): value is RunEndReason {
+  return value === 'blocked' || value === 'incomplete-response' || value === 'completion-unverified'
+}
+
 export function isRun(value: unknown): value is Run {
   return isRecord(value) && validText(value.id) && validText(value.requestId) && validText(value.userMessageId)
     && isModelRef(value.model) && ['running', 'completed', 'failed', 'canceled', 'interrupted'].includes(value.status as string)
-    && (value.failure === undefined || isModelFailure(value.failure))
+    && (value.endReason === undefined ? value.failure === undefined || isModelFailure(value.failure)
+      : value.failure === undefined && isRunEndReason(value.endReason)
+        && value.status === (value.endReason === 'blocked' ? 'completed' : 'failed'))
 }
 
 export function isConversationMessage(value: unknown): value is ConversationMessage {
@@ -186,10 +208,74 @@ export function isConversationMessage(value: unknown): value is ConversationMess
     && (value.role === 'user' || value.role === 'assistant') && typeof value.text === 'string'
 }
 
+export function isApprovalDecision(value: unknown): value is ApprovalDecision {
+  return value === 'approve' || value === 'deny'
+}
+
+export function isAnswerResult(value: unknown): value is ApprovalResult | QuestionResult {
+  return isRecord(value) && (value.status === 'accepted' || value.status === 'stale')
+}
+
+export function isAgentToolOutput(value: unknown): value is AgentToolOutput {
+  return isRecord(value) && typeof value.text === 'string'
+    && (value.exitCode === undefined || Number.isSafeInteger(value.exitCode))
+    && (value.truncated === undefined || typeof value.truncated === 'boolean')
+}
+
+export function isAgentSkills(value: unknown): value is AgentSkills {
+  return isRecord(value) && Array.isArray(value.skills)
+    && value.skills.every((skill: unknown) => isRecord(skill) && validText(skill.name)
+      && validText(skill.description) && validText(skill.path) && (skill.source === 'personal' || skill.source === 'project'))
+}
+
+function isAgentTool(value: unknown): boolean {
+  if (!isRecord(value)) return false
+  if (value.action === 'invalid') return typeof value.name === 'string'
+  if (!validText(value.path)) return false
+  if (value.action === 'use_skill') return validText(value.name) && (value.source === 'personal' || value.source === 'project')
+  if (typeof value.external !== 'boolean') return false
+  switch (value.action) {
+    case 'read_file': return (value.startLine === undefined || Number.isSafeInteger(value.startLine))
+      && (value.endLine === undefined || Number.isSafeInteger(value.endLine))
+    case 'list_directory': return true
+    case 'glob_files': return validText(value.pattern) && typeof value.includeIgnored === 'boolean'
+    case 'search_files': return validText(value.query) && typeof value.caseSensitive === 'boolean'
+      && (value.mode === undefined
+        ? value.glob === undefined && value.includeIgnored === undefined
+        : (value.mode === 'literal' || value.mode === 'regex') && typeof value.includeIgnored === 'boolean'
+          && (value.glob === undefined || validText(value.glob)))
+    case 'edit_file': return typeof value.diff === 'string'
+      && (value.mode === 'create' || value.mode === 'update' || value.mode === 'replace')
+    case 'run_command': return validText(value.command) && (value.shell === 'powershell' || value.shell === 'sh')
+    default: return false
+  }
+}
+
+export function isAgentActivity(value: unknown): value is AgentActivity {
+  if (!isRecord(value) || !validText(value.id) || !validText(value.runId) || !validText(value.afterMessageId)) return false
+  if (value.kind === 'question') {
+    if (!isAgentQuestions(value.questions) || value.approval !== undefined || value.tool !== undefined) return false
+    if (value.status === 'answered') return isAgentAnswers(value.answers) && answersMatchQuestions(value.questions, value.answers)
+    return (value.status === 'pending' || value.status === 'expired') && value.answers === undefined
+  }
+  if (value.kind === 'thinking') return typeof value.summary === 'string'
+    && ['running', 'completed', 'interrupted'].includes(value.status as string)
+  return value.kind === 'tool' && isAgentTool(value.tool)
+    && ['pending', 'running', 'succeeded', 'failed', 'denied', 'expired', 'interrupted'].includes(value.status as string)
+    && (value.approval === undefined || value.approval === 'user' || (value.approval === 'automatic'
+      && value.status !== 'pending' && value.status !== 'denied' && value.status !== 'expired'))
+    && (value.failure === undefined || validText(value.failure))
+    && (value.hasOutput === undefined || typeof value.hasOutput === 'boolean')
+    && (value.exitCode === undefined || Number.isSafeInteger(value.exitCode))
+    && (value.truncated === undefined || typeof value.truncated === 'boolean')
+}
+
 export function isConversationEvent(value: unknown): value is ConversationEvent {
   if (!isRecord(value) || !isSequence(value.sequence)) return false
   switch (value.type) {
     case 'run': return isRun(value.run) && Array.isArray(value.messages) && value.messages.every(isConversationMessage)
+    case 'message': return isConversationMessage(value.message)
+    case 'activity': return isAgentActivity(value.activity)
     case 'text': return validText(value.messageId) && typeof value.text === 'string'
     case 'title': return validText(value.title)
     case 'model': return isModelRef(value.model)
@@ -235,9 +321,9 @@ export function successResult(result: unknown) {
   return { ok: true, result }
 }
 
-export function createPeer(socket: Socket) {
+export function createPeer(socket: Socket, handshakeTimeout = socketTimeout) {
   socket.on('error', () => undefined)
-  socket.setTimeout(socketTimeout, () => socket.destroy())
+  socket.setTimeout(handshakeTimeout, () => socket.destroy())
   const chunks = socket[Symbol.asyncIterator]()
   const empty = Buffer.alloc(0)
   let pending = empty

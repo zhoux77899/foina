@@ -9,6 +9,7 @@ import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
 import test from 'node:test';
+import { isCompletionReview, originalRequest } from './provider-requests.mjs';
 import { createRuntimeFixture } from './runtime-fixture.mjs';
 
 async function createProvider() {
@@ -21,8 +22,8 @@ async function createProvider() {
       const buffers = [];
       for await (const buffer of request) buffers.push(buffer);
       const { messages } = JSON.parse(Buffer.concat(buffers).toString('utf8'));
-      const prompt = messages.at(-1).content;
-      const repeated = requests.some((history) => history.at(-1).content === prompt);
+      const prompt = originalRequest(messages.at(-1).content);
+      const repeated = requests.some((history) => originalRequest(history.at(-1).content) === prompt);
       requests.push(messages);
       response.writeHead(200, { 'content-type': 'text/event-stream' });
 
@@ -39,7 +40,9 @@ async function createProvider() {
           + part({}, 'stop') + 'data: [DONE]\n\n');
       }
 
-      if ((prompt === 'Pause this reply' && !repeated) || prompt === 'Interrupt this reply') {
+      if (isCompletionReview(messages)) {
+        finish('{"decision":"finish"}');
+      } else if ((prompt === 'Pause this reply' && !repeated) || prompt === 'Interrupt this reply') {
         response.write(part({ role: 'assistant', content: 'Partial reply' }, null));
         paused.set(prompt, finish);
       } else if (prompt === 'Slow first reply') {
@@ -145,7 +148,8 @@ test('deduplicates drafts, preserves partial output, and recovers an interrupted
   if (initial.snapshot.runs[0].status === 'running') {
     await nextMatching(updates, (event) => event.type === 'run' && event.run.status === 'completed');
   }
-  assert.equal(provider.requests.filter((history) => history.at(-1).content === 'Remember cedar').length, 1);
+  assert.equal(provider.requests.filter((history) => originalRequest(history.at(-1).content) === 'Remember cedar').length, 1);
+  assert.equal(provider.requests.filter(isCompletionReview).length, 1);
   const followUp = await client.submitPrompt({ sessionId, text: 'Pause this reply', requestId: 'paused' });
   assert.equal(followUp.status, 'accepted');
   await nextMatching(updates, (event) => event.type === 'text' && event.text === 'Partial reply');
@@ -177,11 +181,14 @@ test('deduplicates drafts, preserves partial output, and recovers an interrupted
   const interrupted = await client.submitPrompt({ sessionId, text: 'Interrupt this reply', requestId: 'interrupted' });
   assert.equal(interrupted.status, 'accepted');
   await nextMatching(joined, (event) => event.type === 'text' && event.text === 'Partial reply');
-  const history = provider.requests.find((messages) => messages.at(-1).content === 'Interrupt this reply');
-  assert.deepEqual(history.map(({ role, content }) => [role, content]), [
+  const history = provider.requests.find((messages) => originalRequest(messages.at(-1).content) === 'Interrupt this reply');
+  assert.equal(history[0].role, 'system');
+  assert.deepEqual(history.slice(1, -1).map(({ role, content }) => [role, content]), [
     ['user', 'Remember cedar'], ['assistant', 'Remembered cedar'], ['user', 'Pause this reply'],
-    ['assistant', 'Retried successfully'], ['user', 'Interrupt this reply'],
+    ['assistant', 'Retried successfully'],
   ]);
+  assert.equal(history.at(-1).role, 'user');
+  assert.equal(originalRequest(history.at(-1).content), 'Interrupt this reply');
   await joined.return();
   await runtime.stop();
   provider.complete('Interrupt this reply');
@@ -226,12 +233,16 @@ test('deduplicates drafts, preserves partial output, and recovers an interrupted
   assert.equal(largeSnapshot.messages.at(-1).text.length, 4 * 1024 * 1024 + 32);
 });
 
-test('reports an authenticated metadata-only Runtime on the current discovery path', { timeout: 20_000 }, async (t) => {
+test('checks the conversation version and waits for a busy Runtime during a Session', { timeout: 30_000 }, async (t) => {
   const directory = await mkdtemp(join(tmpdir(), 'foina-runtime-capability-'));
   const runtime = createRuntimeFixture(join(directory, 'runtime'));
   const endpoint = process.platform === 'win32' ? `\\\\.\\pipe\\foina-runtime-${randomUUID()}` : join(directory, 'runtime.sock');
   const token = 'a'.repeat(64);
   const nonce = 'b'.repeat(64);
+  const session = { id: 'session', workspacePath: directory, title: 'Session', createdAt: new Date().toISOString() };
+  let conversationVersion;
+  let delayChallenge = false;
+  const received = [];
   const server = createSocketServer((socket) => {
     const lines = createInterface({ input: socket });
     void (async () => {
@@ -239,11 +250,19 @@ test('reports an authenticated metadata-only Runtime on the current discovery pa
       const { nonce: clientNonce } = JSON.parse(line);
       const proof = createHmac('sha256', Buffer.from(token, 'hex'))
         .update(`foina-runtime-v1:server:${clientNonce}:${nonce}`).digest('hex');
+      // Windows process creation can delay the next handshake past the two-second discovery timeout.
+      if (delayChallenge) await delay(2300);
+      if (socket.destroyed) return;
       const request = once(lines, 'line');
       socket.write(`${JSON.stringify({ nonce, proof })}\n`);
       const [body] = await request;
-      assert.equal(JSON.parse(body).request.command, 'identity');
-      socket.end(`${JSON.stringify({ ok: true, result: { id: 'metadata-only', pid: process.pid } })}\n`);
+      const { command } = JSON.parse(body).request;
+      received.push(command);
+      if (command === 'open-session' || command === 'answer-agent-question') await delay(2300);
+      const result = command === 'identity'
+        ? { id: 'fixture-runtime', pid: process.pid, conversationVersion }
+        : command === 'open-session' ? session : { status: 'stale' };
+      socket.end(`${JSON.stringify({ ok: true, result })}\n`);
     })().catch(() => socket.destroy());
   });
   let stopped = false;
@@ -264,4 +283,20 @@ test('reports an authenticated metadata-only Runtime on the current discovery pa
   await once(server, 'listening');
   await writeFile(join(runtime.directory, 'endpoint.json'), JSON.stringify({ version: 1, endpoint, token }), { mode: 0o600 });
   await assert.rejects(runtime.observer.connect(), { code: 'legacy-runtime-active' });
+  conversationVersion = 2;
+  await assert.rejects(runtime.observer.connect(), { code: 'legacy-runtime-active' });
+  conversationVersion = 3;
+  await assert.rejects(runtime.observer.connect(), { code: 'legacy-runtime-active' });
+  conversationVersion = 4;
+  await runtime.observer.connect();
+  delayChallenge = true;
+  // The desktop verifies the Session's workspace before forwarding a decision.
+  const opened = await runtime.observer.openSession(session.id);
+  assert.deepEqual(opened, session);
+  assert.deepEqual(await runtime.observer.answerAgentApproval(opened.id, 'activity', 'approve'), { status: 'stale' });
+  delayChallenge = false;
+  assert.deepEqual(await runtime.observer.answerAgentQuestion(opened.id, 'question', [{ skipped: true }]), { status: 'stale' });
+  assert.deepEqual(received, [
+    'identity', 'identity', 'identity', 'identity', 'open-session', 'answer-agent-approval', 'answer-agent-question',
+  ]);
 });

@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { once } from 'node:events'
 import { createServer, type Socket } from 'node:net'
 import {
-  defaultConfigurationDirectory, defaultRuntimeDirectory, existingLegacyRuntimeDirectory, migrateLegacySessions,
+  defaultConfigurationDirectory, defaultRuntimeDirectory, existingLegacyRuntimeDirectory, legacyRuntimeDirectory, migrateLegacySessions,
   publishDiscovery, requirePrivateDirectory, reserveEndpoint,
 } from './discovery'
 import type { ConversationEvent, ModelService } from './conversation'
@@ -10,7 +10,7 @@ import { openConversationStore } from './conversation-store'
 import { createModelService } from './models'
 import {
   commandSocketTimeout, conversationProtocolVersion, createPeer, encodeFrame, isRecord, isSecret, matchesProof,
-  newSecret, proof, protocolVersion, RuntimeError, successResult, type RuntimeIdentity,
+  newSecret, proof, protocolVersion, RuntimeError, sessionSocketTimeout, successResult, type RuntimeIdentity,
 } from './protocol'
 import { createRunService } from './run-service'
 import { acquireRuntimeOwner, openSessionStore, readCommand } from './sessions'
@@ -51,12 +51,13 @@ async function observeConversation(
   const { snapshot, unsubscribe } = runs.observe(sessionId, enqueue)
   const closed = new Promise<void>((resolve) => socket.once('close', resolve))
   try {
-    const { session, model, sequence, messages, runs: history } = snapshot
+    const { session, model, sequence, messages, runs: history, activities } = snapshot
     tail = (async () => {
       await peer.send(successResult({ type: 'snapshot', model, sequence }))
       await peer.send(successResult(session))
       for (const message of messages) await peer.send(successResult({ type: 'snapshot-message', message }))
       for (const run of history) await peer.send(successResult({ type: 'snapshot-run', run }))
+      for (const activity of activities) await peer.send(successResult({ type: 'snapshot-activity', activity }))
       await peer.send(successResult({ type: 'snapshot-end' }))
     })().catch(() => { socket.destroy() })
     await closed
@@ -69,7 +70,7 @@ async function handleConnection(
   socket: Socket, token: string, identity: RuntimeIdentity, sessions: ReturnType<typeof openSessionStore>,
   runs: RunService, models: ModelService,
 ): Promise<void> {
-  const peer = createPeer(socket)
+  const peer = createPeer(socket, sessionSocketTimeout)
   try {
     const hello = await peer.read()
     if (!isRecord(hello) || hello.version !== protocolVersion || !isSecret(hello.nonce)) {
@@ -118,7 +119,19 @@ async function handleConnection(
           await observeConversation(socket, peer, runs, command.sessionId)
           break
         case 'cancel-run':
-          await peer.send(successResult(runs.cancel(command.sessionId, command.runId)))
+          await peer.send(successResult(await runs.cancel(command.sessionId, command.runId)))
+          break
+        case 'answer-agent-approval':
+          await peer.send(successResult(runs.answerApproval(command.sessionId, command.activityId, command.decision)))
+          break
+        case 'answer-agent-question':
+          await peer.send(successResult(runs.answerQuestion(command.sessionId, command.activityId, command.answers)))
+          break
+        case 'agent-output':
+          await peer.send(successResult(runs.output(command.sessionId, command.activityId)))
+          break
+        case 'agent-skills':
+          await peer.send(successResult(await runs.skills(command.workspacePath)))
           break
         case 'set-session-model':
           runs.setModel(command.sessionId, command.model)
@@ -159,7 +172,9 @@ async function runRuntime(directory: string): Promise<void> {
         const models = createModelService(directory, {
           configurationDirectory: defaultDirectory ? defaultConfigurationDirectory() : directory,
         })
-        const runs = createRunService(openConversationStore(sessions), models)
+        const privateDirectories = [directory, defaultRuntimeDirectory(), legacyRuntimeDirectory()]
+          .filter((path): path is string => path !== undefined)
+        const runs = createRunService(openConversationStore(sessions), models, { privateDirectories })
         const identity = { id: randomUUID(), pid: process.pid }
         const token = newSecret()
         const connections = new Set<Socket>()

@@ -1,4 +1,4 @@
-import type { ModelFailure, ModelProtocol, RunStatus } from "../../../../packages/runtime/src/conversation";
+import type { ModelFailure, ModelProtocol, RunEndReason, RunStatus } from "../../../../packages/runtime/src/conversation";
 import type { AppLanguage } from "../shared/desktop";
 
 export interface ConversationMessages {
@@ -13,6 +13,7 @@ export interface ConversationMessages {
   configureModels: string;
   runBusy: string;
   runStatus: Record<Exclude<RunStatus, "completed">, string>;
+  runEndReason: Record<RunEndReason, string>;
   modelFailures: Record<ModelFailure, string>;
   submitFailed: string;
   stopFailed: string;
@@ -86,6 +87,11 @@ export const conversationCatalog: Record<AppLanguage, ConversationMessages> = {
       running: "Generating a reply…",
       failed: "Run failed", canceled: "Run canceled", interrupted: "Run interrupted",
     },
+    runEndReason: {
+      blocked: "Your input is needed to continue.",
+      "incomplete-response": "The model did not return a complete reply.",
+      "completion-unverified": "Foina could not verify that the task was complete.",
+    },
     modelFailures: {
       "model-required": "Choose a model before sending.",
       "model-unavailable": "This model is unavailable. Check the model ID or choose another model.",
@@ -135,6 +141,11 @@ export const conversationCatalog: Record<AppLanguage, ConversationMessages> = {
     runStatus: {
       running: "正在生成回复…",
       failed: "运行失败", canceled: "运行已取消", interrupted: "运行已中断",
+    },
+    runEndReason: {
+      blocked: "需要你的输入才能继续。",
+      "incomplete-response": "模型未能返回完整回复。",
+      "completion-unverified": "Foina 无法确认任务是否完成。",
     },
     modelFailures: {
       "model-required": "发送前请选择模型。",

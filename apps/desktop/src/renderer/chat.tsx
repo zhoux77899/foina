@@ -1,9 +1,12 @@
-import { useEffect, useId, useLayoutEffect, useRef, useState, type Ref } from "react";
+import { Fragment, useEffect, useId, useLayoutEffect, useRef, useState, type Ref } from "react";
+import type { AgentActivity } from "../../../../packages/runtime/src/agent";
 import type { ConversationSnapshot, ConversationUpdate, ModelConfiguration, ModelRef, Run, SubmitResult } from "../../../../packages/runtime/src/conversation";
 import type { SessionSummary } from "../shared/desktop";
+import { ChatActivity } from "./chat-activity";
 import { Button, IconButton } from "./board-ui/buttons";
 import { Textarea } from "./board-ui/textarea";
 import { ChatErrorCard } from "./chat-error-card";
+import { ChatSkills } from "./chat-skills";
 import { SendGlyph, StopGlyph } from "./icons";
 import type { Messages } from "./messages";
 import { ModelPicker } from "./model-picker";
@@ -17,6 +20,17 @@ function applyUpdate(previous: ConversationSnapshot | null, event: ConversationU
   switch (event.type) {
     case "title": return { ...snapshot, session: { ...snapshot.session, title: event.title } };
     case "model": return { ...snapshot, model: event.model };
+    case "activity": return {
+      ...snapshot,
+      activities: snapshot.activities.some(({ id }) => id === event.activity.id)
+        ? snapshot.activities.map((activity) => activity.id === event.activity.id ? event.activity : activity)
+        : [...snapshot.activities, event.activity],
+    };
+    case "message": return {
+      ...snapshot,
+      messages: snapshot.messages.some(({ id }) => id === event.message.id)
+        ? snapshot.messages : [...snapshot.messages, event.message],
+    };
     case "text": return {
       ...snapshot,
       messages: snapshot.messages.map((message) => message.id === event.messageId
@@ -179,9 +193,23 @@ export function Conversation({
 
   const messageList = snapshot?.messages ?? [];
   const runsById = new Map(runs.map((run) => [run.id, run]));
+  const lastAssistantMessage = new Map<string, string>();
+  for (const message of messageList) {
+    if (message.role === "assistant") lastAssistantMessage.set(message.runId, message.id);
+  }
+  const activitiesByMessage = new Map<string, AgentActivity[]>();
+  const liveActivities = snapshot?.activities ?? [];
+  for (const activity of liveActivities) {
+    const activities = activitiesByMessage.get(activity.afterMessageId);
+    if (activities) activities.push(activity);
+    else activitiesByMessage.set(activity.afterMessageId, [activity]);
+  }
+  const pending = liveActivities.find((activity) => activity.runId === active?.id && activity.status === "pending");
   const latestUser = messageList.find((message) => message.id === latest?.userMessageId);
   const canRetry = latest && latest.status !== "completed" && latest.status !== "running";
-  const composerStatus = notice?.kind === "status" ? notice.message : active && !notice ? messages.runStatus.running : null;
+  const composerStatus = notice?.kind === "status" ? notice.message
+    : pending?.kind === "question" ? messages.agent.waitingForAnswer
+    : pending ? messages.agent.waitingForApproval : active && !notice ? messages.runStatus.running : null;
   const reconnectButton = offline && (
     <Button className="action" onClick={() => setReconnect((current) => current + 1)}>{messages.retry}</Button>
   );
@@ -195,21 +223,26 @@ export function Conversation({
         <ol className="conversation-messages" data-testid="conversation-messages">
           {messageList.map((message) => {
             const run = message.role === "assistant" ? runsById.get(message.runId) : undefined;
-            if (run?.status === "running" && !message.text) return null;
+            const activities = activitiesByMessage.get(message.id);
+            const runEnd = run && lastAssistantMessage.get(run.id) === message.id
+              && (run.endReason || run.status === "failed" || run.status === "interrupted" || run.status === "canceled")
+              ? <RunEnd run={run} announce={run.id === latest?.id} messages={messages} /> : null;
             return (
-              <li key={message.id} className="conversation-message" data-role={message.role}>
-                <span className="sr-only">{message.role === "user" ? messages.userMessage : messages.assistantMessage}</span>
-                {message.text && <p className="message-text">{message.text}</p>}
-                {(run?.status === "failed" || run?.status === "interrupted") && (
-                  <ChatErrorCard message={messages.runStatus[run.status]} announce={run.id === latest?.id}
-                    detail={run.failure ? messages.modelFailures[run.failure] : undefined} />
+              <Fragment key={message.id}>
+                {(message.text || (runEnd && !activities)) && (
+                  <li className="conversation-message" data-role={message.role}>
+                    <span className="sr-only">{message.role === "user" ? messages.userMessage : messages.assistantMessage}</span>
+                    {message.text && <p className="message-text">{message.text}</p>}
+                    {!activities && runEnd}
+                  </li>
                 )}
-                {run?.status === "canceled" && (
-                  <p className="conversation-feedback" role={run.id === latest?.id ? "status" : undefined}>
-                    {messages.runStatus.canceled}
-                  </p>
-                )}
-              </li>
+                {sessionId && activities?.map((activity) => (
+                  <ChatActivity key={activity.id} activity={activity} messages={messages.agent}
+                    workspaceId={workspaceId} workspacePath={snapshot?.session.workspacePath ?? ""} sessionId={sessionId}
+                    canAnswer={pending?.id === activity.id && !offline} />
+                ))}
+                {activities && runEnd && <li className="conversation-message">{runEnd}</li>}
+              </Fragment>
             );
           })}
         </ol>
@@ -254,6 +287,15 @@ export function Conversation({
                 {messages.retry}
               </Button>
             )}
+            <ChatSkills workspaceId={workspaceId} messages={messages.agent} disabled={sending}
+              onSelect={(name) => {
+                onInput(`${text}${text && !/\s$/.test(text) ? " " : ""}$${name} `);
+                requestAnimationFrame(() => {
+                  const field = composer.current?.querySelector("textarea");
+                  field?.focus();
+                  field?.setSelectionRange(field.value.length, field.value.length);
+                });
+              }} />
             <div className="composer-end">
               <ModelPicker configuration={configuration} selected={selected} messages={messages} pending={changingModel}
                 variant="ghost" onChange={(model) => void choose(model)} />
@@ -268,4 +310,20 @@ export function Conversation({
       </div>
     </div>
   );
+}
+
+function RunEnd({ run, announce, messages }: {
+  run: Run;
+  announce: boolean;
+  messages: Messages;
+}) {
+  const { status, endReason, failure } = run;
+  if (status === "canceled" || endReason === "blocked") {
+    return <p className="conversation-feedback" role={announce ? "status" : undefined}>
+      {endReason === "blocked" ? messages.runEndReason.blocked : messages.runStatus.canceled}
+    </p>;
+  }
+  if (status !== "failed" && status !== "interrupted") return null;
+  return <ChatErrorCard message={endReason ? messages.runEndReason[endReason] : messages.runStatus[status]}
+    announce={announce} detail={failure ? messages.modelFailures[failure] : undefined} />;
 }

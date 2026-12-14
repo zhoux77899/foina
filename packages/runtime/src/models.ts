@@ -352,14 +352,14 @@ export function createModelService(directory: string, {
         const { provider, apiKey } = custom
         const option = provider.models.find(({ id }) => id === ref.modelId)
         if (!option) throw new ModelError('model-unavailable')
-        return customRunModel(provider.protocol, provider.baseUrl, provider.id, option, apiKey)
+        return customRunModel(provider.protocol, provider.baseUrl, provider.id, option, apiKey, provider.credentialId)
       }
       if (!(await auth.listAccounts()).some(({ id }) => id === ref.connectionId)) throw new ModelError('model-unavailable')
       const access = await auth.resolveAccess(ref.connectionId, signal)
       const models = chatGptModels.get(ref.connectionId) ?? await refreshChatGptModels(ref.connectionId, signal)
       const option = models.find(({ id }) => id === ref.modelId)
       if (!option) throw new ModelError('model-unavailable')
-      return chatGptRunModel(option, access)
+      return chatGptRunModel(option, access, ref.connectionId)
     } catch (error) {
       if (error instanceof ModelError) throw error
       throw new ModelError(error instanceof ChatGptAuthError ? authFailure(error.code) : 'provider-unavailable')

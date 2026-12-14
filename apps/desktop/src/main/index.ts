@@ -11,8 +11,9 @@ import {
   type IpcMainInvokeEvent,
 } from 'electron'
 import { createRuntimeClient, type Session } from '../../../../packages/runtime/src/client'
+import { isAgentAnswers } from '../../../../packages/runtime/src/agent-questions'
 import type { ModelCommand, ModelRef } from '../../../../packages/runtime/src/conversation'
-import { parseModelCommand, RuntimeError } from '../../../../packages/runtime/src/protocol'
+import { isApprovalDecision, parseModelCommand, RuntimeError, validText } from '../../../../packages/runtime/src/protocol'
 import {
   desktopChannel,
   desktopTitleBarHeight,
@@ -218,6 +219,32 @@ async function start(): Promise<void> {
     const session = await requireSession(workspaceId, sessionId)
     if (typeof runId !== 'string') throw new Error('INVALID_RUN_ID')
     await runtime.cancelRun(session.id, runId)
+  })
+  ipcMain.handle(desktopChannel.answerAgentApproval, async (
+    event, workspaceId: unknown, sessionId: unknown, activityId: unknown, decision: unknown,
+  ) => {
+    requireAppWindow(event)
+    const session = await requireSession(workspaceId, sessionId)
+    if (!validText(activityId) || !isApprovalDecision(decision)) throw new Error('INVALID_APPROVAL')
+    return runtime.answerAgentApproval(session.id, activityId, decision)
+  })
+  ipcMain.handle(desktopChannel.answerAgentQuestion, async (
+    event, workspaceId: unknown, sessionId: unknown, activityId: unknown, answers: unknown,
+  ) => {
+    requireAppWindow(event)
+    const session = await requireSession(workspaceId, sessionId)
+    if (!validText(activityId) || !isAgentAnswers(answers)) throw new Error('INVALID_ANSWERS')
+    return runtime.answerAgentQuestion(session.id, activityId, answers)
+  })
+  ipcMain.handle(desktopChannel.agentOutput, async (event, workspaceId: unknown, sessionId: unknown, activityId: unknown) => {
+    requireAppWindow(event)
+    const session = await requireSession(workspaceId, sessionId)
+    if (!validText(activityId)) throw new Error('INVALID_ACTIVITY_ID')
+    return runtime.agentOutput(session.id, activityId)
+  })
+  ipcMain.handle(desktopChannel.agentSkills, (event, workspaceId: unknown) => {
+    requireAppWindow(event)
+    return runtime.agentSkills(requireWorkspacePath(workspaceId))
   })
   ipcMain.handle(desktopChannel.setSessionModel, async (
     event, workspaceId: unknown, sessionId: unknown, model: ModelRef,
