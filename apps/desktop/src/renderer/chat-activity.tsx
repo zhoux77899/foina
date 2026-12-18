@@ -1,4 +1,4 @@
-import { useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type Ref } from "react";
 import type { AgentActivity, AgentToolActivity, AgentToolOutput, ApprovalDecision } from "../../../../packages/runtime/src/agent";
 import type { AgentMessages } from "./agent-messages";
 import { Button } from "./board-ui/buttons";
@@ -43,7 +43,7 @@ function ToolActivity({ activity, messages, workspaceId, workspacePath, sessionI
   activity: AgentToolActivity;
 }) {
   const titleId = useId();
-  const [decisionState, setDecisionState] = useState<"idle" | "sending" | "sent" | "error">("idle");
+  const [decisionState, setDecisionState] = useState<"idle" | "sending" | "accepted" | "stale" | "error">("idle");
   const decisionBusy = useRef(false);
   const approvalFocus = useRef<HTMLButtonElement | null>(null);
   const statusText = useRef<HTMLSpanElement>(null);
@@ -64,8 +64,8 @@ function ToolActivity({ activity, messages, workspaceId, workspacePath, sessionI
     decisionBusy.current = true;
     setDecisionState("sending");
     try {
-      await window.foina.answerAgentApproval(workspaceId, sessionId, id, decision);
-      setDecisionState("sent");
+      const result = await window.foina.answerAgentApproval(workspaceId, sessionId, id, decision);
+      setDecisionState(result.status);
     } catch {
       decisionBusy.current = false;
       setDecisionState("error");
@@ -82,7 +82,7 @@ function ToolActivity({ activity, messages, workspaceId, workspacePath, sessionI
     }
   }
 
-  const disabled = !canAnswer || decisionState === "sending" || decisionState === "sent";
+  const disabled = !canAnswer || (decisionState !== "idle" && decisionState !== "error");
   const target = tool.action === "invalid" ? tool.name : tool.path;
   const edited = tool.action === "edit_file";
   const diff = edited ? tool.diff : "";
@@ -161,6 +161,7 @@ function ToolActivity({ activity, messages, workspaceId, workspacePath, sessionI
           </div>
         )}
         {pending && decisionState === "error" && <p className="activity-meta" role="alert">{messages.approvalFailed}</p>}
+        {decisionState === "stale" && <p className="activity-meta" role="status">{messages.requestHandled}</p>}
         {activity.hasOutput && (
           <ActivityDisclosure label={messages.output} onOpen={() => void loadOutput()}>
             {output === "loading" && <p className="activity-meta" role="status">{messages.outputLoading}</p>}
@@ -180,9 +181,12 @@ function ToolActivity({ activity, messages, workspaceId, workspacePath, sessionI
   );
 }
 
-export function ChatActivity({ activity, ...props }: ActivityProps & { activity: AgentActivity }) {
+export function ChatActivity({ activity, questionRef, ...props }: ActivityProps & {
+  activity: AgentActivity;
+  questionRef?: Ref<HTMLLIElement>;
+}) {
   if (activity.kind === "tool") return <ToolActivity activity={activity} {...props} />;
-  if (activity.kind === "question") return <QuestionActivity activity={activity} {...props} />;
+  if (activity.kind === "question") return <QuestionActivity ref={questionRef} activity={activity} {...props} />;
 
   const label = props.messages.thinkingStatus[activity.status];
   return (

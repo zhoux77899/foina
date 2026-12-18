@@ -4,7 +4,6 @@ import { lstat, mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/
 import { homedir, tmpdir } from 'node:os'
 import { basename, isAbsolute, join } from 'node:path'
 import { promisify } from 'node:util'
-import { backup, DatabaseSync } from 'node:sqlite'
 import { isRecord, isSecret, protocolVersion, RuntimeError } from './protocol'
 
 const runFile = promisify(execFile)
@@ -71,6 +70,7 @@ export async function migrateLegacySessions(directory: string, legacyDirectory: 
 
   const temporaryPath = join(directory, `${sessionFile}.${randomUUID()}.tmp`)
   try {
+    const { backup, DatabaseSync } = await import('node:sqlite')
     const source = new DatabaseSync(sourcePath, { readOnly: true })
     try {
       await backup(source, temporaryPath)

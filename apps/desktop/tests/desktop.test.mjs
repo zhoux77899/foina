@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
 import { access, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, join, sep } from "node:path";
@@ -12,6 +14,7 @@ import { createRuntimeFixture } from "./runtime-fixture.mjs";
 
 const desktopDirectory = fileURLToPath(new URL("../", import.meta.url));
 const mainEntry = fileURLToPath(new URL("../out/main/index.js", import.meta.url));
+const cliEntry = fileURLToPath(new URL("../../cli/out/foina.mjs", import.meta.url));
 
 function dropSubmitAcknowledgments(ipcMain, remaining) {
   const handle = ipcMain.handle;
@@ -239,11 +242,16 @@ async function createConversationProvider(t, externalReadme = "README.md") {
       } else if (prompt === "Remember the word cedar") {
         reply.delta("I remember");
         pending.set("opening", reply);
-      } else if (prompt === "What word did I give you?") {
+      } else if (prompt === "What word did I give you?" || prompt === "Repeat the word slowly") {
         const contextMatches = messages.some(({ role, content }) => role === "user" && content === "Remember the word cedar")
           && messages.some(({ role, content }) => role === "assistant" && content === "I remember cedar.");
-        reply.delta(contextMatches ? "The word was cedar." : "Context missing");
-        reply.finish();
+        if (prompt === "Repeat the word slowly") {
+          reply.delta(contextMatches ? "The word was" : "Context missing");
+          pending.set("follow-up", reply);
+        } else {
+          reply.delta(contextMatches ? "The word was cedar." : "Context missing");
+          reply.finish();
+        }
       } else if (prompt === "Stop this reply") {
         reply.delta("Retained partial reply");
         pending.set("cancel", reply);
@@ -317,6 +325,232 @@ async function createConversationProvider(t, externalReadme = "README.md") {
     },
   };
 }
+
+async function createExchange(t) {
+  // Release the CLI working directory before the desktop fixture removes the project.
+  const clients = new Set();
+  t.after(() => Promise.all([...clients].map((child) => {
+    const closed = once(child, "close");
+    child.kill();
+    return closed;
+  })));
+  const fixture = await createFixture(t);
+  await writeFile(fixture.preferencesFile, JSON.stringify({ version: 1, languagePreference: "en", recentWorkspaces: [] }));
+  const readme = join(fixture.second, "README.md");
+  await writeFile(readme, "immutable-read-marker");
+  const provider = await createConversationProvider(t, readme);
+
+  async function configureModel() {
+    const result = await fixture.runtime.observer.modelCommand({ action: "save-provider", provider: {
+      label: "Local fixture", protocol: "openai-completions", baseUrl: provider.baseUrl, auth: "none",
+      models: [{ id: "deterministic-model", label: "Deterministic" }],
+    } });
+    assert.equal(result.status, "configuration");
+  }
+
+  function cli(...args) {
+    const child = spawn(process.execPath, [cliEntry, ...args], {
+      cwd: fixture.first,
+      env: { ...process.env, FOINA_RUNTIME_DIRECTORY: fixture.runtime.directory },
+      windowsHide: true,
+    });
+    clients.add(child);
+    let output = "";
+    let errors = "";
+    let exitCode;
+    child.stdout.setEncoding("utf8").on("data", (chunk) => { output += chunk; });
+    child.stderr.setEncoding("utf8").on("data", (chunk) => { errors += chunk; });
+    child.once("close", (code) => {
+      clients.delete(child);
+      exitCode = code;
+    });
+    return {
+      send(text) { child.stdin.write(`${text}\n`); },
+      async see(text) {
+        await expect.poll(() => exitCode === undefined ? output : output + errors, { timeout: 10_000 }).toContain(text);
+      },
+      async finished(expectedCode = 0) {
+        await expect.poll(() => exitCode, { timeout: 15_000 }).not.toBeUndefined();
+        assert.equal(exitCode, expectedCode, output + errors);
+        return output;
+      },
+    };
+  }
+  return { ...fixture, cli, configureModel, provider };
+}
+
+test("a CLI joins a streaming desktop Session and streams its follow-up back to the same window", { timeout: 60_000 }, async (t) => {
+  const fixture = await createExchange(t);
+  const { observer } = fixture.runtime;
+  const { app, window } = await fixture.launch();
+  await respondToPicker(app, window.getByTestId("sidebar-open"), fixture.first);
+  await expectExpandedProject(window, fixture.first);
+  await expect.poll(() => observer.connect().catch(() => null), { timeout: 10_000 }).not.toBeNull();
+  const identity = await observer.connect();
+  await fixture.configureModel();
+  const project = projectButton(window, fixture.first);
+  await project.hover();
+  await project.locator("..").getByTestId("new-session").click();
+  await window.getByTestId("chat-model").click();
+  await window.getByRole("option", { name: /^Deterministic.*Local fixture$/ }).click();
+  await window.getByTestId("chat-prompt").fill("Remember the word cedar");
+  await window.getByRole("button", { name: "Send", exact: true }).click();
+  const timeline = window.getByTestId("conversation-messages").locator(".message-text");
+  await expect(timeline).toHaveText(["Remember the word cedar", "I remember"]);
+  await fixture.provider.release("title", "Cedar exchange");
+  const [session] = await observer.listSessions(fixture.first);
+  const [first] = (await observer.readConversation(session.id)).runs;
+  await window.getByRole("button", { name: "Session details", exact: true }).click();
+  const details = window.getByRole("dialog", { name: "Session details" });
+  await expect(details.getByTestId("session-id")).toHaveText(session.id);
+  const run = (id) => details.getByTestId("run-details").filter({ hasText: id }).getByRole("status");
+  await expect(run(first.id)).toHaveText("Generating a reply…");
+
+  const terminal = fixture.cli("join", session.id);
+  await terminal.see(`Session ${session.id}`);
+  await terminal.see(`Run ${first.id} running`);
+  await terminal.see("Foina: I remember");
+  await fixture.provider.release("opening", " cedar.");
+  await terminal.see(`Run ${first.id} completed`);
+  await expect(run(first.id)).toHaveText("Completed");
+  terminal.send("Repeat the word slowly");
+  const messages = ["Remember the word cedar", "I remember cedar.", "Repeat the word slowly", "The word was"];
+  await expect(timeline).toHaveText(messages);
+  const second = (await observer.readConversation(session.id)).runs.at(-1);
+  assert.notEqual(first.id, second.id);
+  await expect(run(second.id)).toHaveText("Generating a reply…");
+  await terminal.see(`Run ${second.id} running`);
+  await terminal.see("Foina: The word was");
+  await fixture.provider.release("follow-up", " cedar.");
+  await terminal.see(`Run ${second.id} completed`);
+  await expect(run(second.id)).toHaveText("Completed");
+  await expect(details.getByTestId("run-details")).toHaveCount(2);
+  messages[3] = "The word was cedar.";
+  await expect(timeline).toHaveText(messages);
+  terminal.send("/exit");
+  const output = await terminal.finished();
+  assert.deepEqual(output.match(/^(?:User|Foina): .*$/gm), messages.map((text, index) =>
+    `${index % 2 === 0 ? "User" : "Foina"}: ${text}`));
+  assert.equal(fixture.provider.requests.filter(isCompletionReview).length, 2);
+  assert.deepEqual(await observer.connect(), identity);
+});
+
+test("a standalone CLI and desktop share cancellation, an Approval and a Question", { timeout: 75_000 }, async (t) => {
+  const fixture = await createExchange(t);
+  const { observer } = fixture.runtime;
+  await assert.rejects(observer.connect(), { code: "unavailable" });
+  await fixture.cli("list").finished();
+  const identity = await observer.connect();
+  await fixture.configureModel();
+  const opening = fixture.cli();
+  opening.send("/model 1");
+  opening.send("Stop this reply");
+  await opening.see("Foina: Retained partial reply");
+  await fixture.provider.release("title", "CLI conversation");
+  await expect.poll(async () => (await observer.listSessions(fixture.first))[0]?.title).toBe("CLI conversation");
+  const [session] = await observer.listSessions(fixture.first);
+  await opening.see(`Session ${session.id}`);
+  opening.send("/exit");
+  await opening.finished();
+  const list = await fixture.cli("list").finished();
+  assert.ok(list.includes(session.id) && list.includes("CLI conversation"));
+  assert.ok(!(await fixture.cli("--workspace", fixture.second, "list").finished()).includes(session.id));
+  const wrong = await fixture.cli("--workspace", fixture.second, "join", session.id).finished(1);
+  assert.ok(wrong.includes("Session not found in this workspace"));
+  assert.ok(!wrong.includes("Retained partial reply"));
+
+  const { app, window } = await fixture.launch();
+  await respondToPicker(app, window.getByTestId("sidebar-open"), fixture.first);
+  await sessionButton(window, "CLI conversation").click();
+  const prompt = window.getByTestId("chat-prompt");
+  const send = window.getByRole("button", { name: "Send", exact: true });
+  await expect(window.getByText("Retained partial reply", { exact: true })).toBeVisible();
+  const [first] = (await observer.readConversation(session.id)).runs;
+  const terminal = fixture.cli("join", session.id);
+  await terminal.see(`Run ${first.id} running`);
+  terminal.send("Do not queue this request");
+  await terminal.see(`Session busy. Follow active Run ${first.id}`);
+  await window.getByRole("button", { name: "Stop", exact: true }).click();
+  await terminal.see(`Run ${first.id} canceled`);
+  await fixture.provider.release("cancel", " late text");
+
+  async function respondFromCli(activity, waiting, command) {
+    await window.getByRole("button", { name: "Session details", exact: true }).click();
+    const row = window.getByTestId("run-details").filter({ hasText: activity.runId });
+    await expect(row).toContainText(activity.id);
+    await expect(row.getByRole("status")).toHaveText(waiting);
+    terminal.send(command);
+    await terminal.see(`Run ${activity.runId} completed`);
+    await expect(row.getByRole("status")).toHaveText("Completed");
+    await expect(row).not.toContainText(activity.id);
+    await window.keyboard.press("Escape");
+  }
+
+  await prompt.fill("Read the external README");
+  await send.click();
+  const tool = window.getByTestId("chat-tool-activity");
+  await expect(tool).toHaveAttribute("data-status", "pending");
+  const approval = (await observer.readConversation(session.id)).activities.at(-1);
+  await terminal.see(`Approval ${approval.id}`);
+  await terminal.see("README.md");
+  await respondFromCli(approval, "Waiting for your approval…", `/approve ${approval.id}`);
+  terminal.send(`/deny ${approval.id}`);
+  await terminal.see("This request has already been handled or expired.");
+  await expect(tool).toHaveAttribute("data-status", "succeeded");
+  await expect(window.getByText("I received the README.", { exact: true })).toBeVisible();
+
+  await prompt.fill("Ask for preferences");
+  await send.click();
+  const card = window.getByTestId("chat-question-activity");
+  await expect(card).toHaveAttribute("data-status", "pending");
+  const question = (await observer.readConversation(session.id)).activities.at(-1);
+  await terminal.see(`Question ${question.id}`);
+  await terminal.see("Choose a format");
+  await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setContentSize(640, 520));
+  await expect(card.getByText("Choose a format")).toBeInViewport({ ratio: 1 });
+  const answers = [{ selected: [1] }, { selected: [0, 1], text: "Lint" }, { selected: [], text: "Notes" }, { skipped: true }];
+  await respondFromCli(question, "Waiting for your answers…", `/answer ${question.id} ${JSON.stringify(answers)}`);
+  await expect(card).toHaveAttribute("data-status", "answered");
+  await expect(card.getByText("Notes", { exact: true })).toBeVisible();
+  const reply = window.getByText("Preferences received.");
+  await expect(reply).toBeVisible();
+  await expect.poll(async () => {
+    const message = await reply.boundingBox();
+    const composer = await window.locator(".composer").boundingBox();
+    return message.y + message.height <= composer.y;
+  }).toBe(true);
+
+  await prompt.fill("Stop this reply");
+  await send.click();
+  await expect(window.getByText("Retained partial reply", { exact: true })).toHaveCount(2);
+  const last = (await observer.readConversation(session.id)).runs.at(-1);
+  await terminal.see(`Run ${last.id} running`);
+  terminal.send("/cancel");
+  await terminal.see(`Run ${last.id} canceled`);
+  await expect(window.getByText("Run canceled", { exact: true })).toHaveCount(2);
+  await fixture.provider.release("cancel", " late text");
+
+  await prompt.fill("Remember the word cedar");
+  await send.click();
+  await terminal.see("Foina: I remember");
+  await fixture.close();
+  await fixture.provider.release("opening", " cedar.");
+  await terminal.see("Foina: I remember cedar.");
+  const resumed = (await fixture.launch()).window;
+  await projectButton(resumed, fixture.first).press("Enter");
+  await sessionButton(resumed, "CLI conversation").press("Enter");
+  const saved = await observer.readConversation(session.id);
+  await terminal.see(`Run ${saved.runs.at(-1).id} completed`);
+  await expect(resumed.getByTestId("conversation-messages").locator(".message-text"))
+    .toHaveText(saved.messages.map(({ text }) => text).filter(Boolean));
+  terminal.send("/exit");
+  const output = await terminal.finished();
+  assert.equal(output.match(/I remember cedar\./g)?.length, 1);
+  assert.equal(output.match(/Retained partial reply/g)?.length, 2);
+  assert.ok(!output.includes("late text"));
+  assert.ok(!output.includes("Do not queue this request"));
+  assert.deepEqual(await observer.connect(), identity);
+});
 
 test("reuses a draft request after visiting settings unless the selected model changes", { timeout: 45_000 }, async (t) => {
   const fixture = await createFixture(t, { lostSubmitAcknowledgments: 2 });
@@ -748,6 +982,7 @@ test("answers questions inline and reviews external search and replacement detai
   } });
   const session = await client.createSession(fixture.first, "Questions and approvals");
   const { app, window } = await fixture.launch();
+  await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setContentSize(640, 520));
   await respondToPicker(app, window.getByTestId("sidebar-open"), fixture.first);
   await sessionButton(window, session.title).press("Enter");
   await window.getByTestId("chat-model").press("Enter");
@@ -761,7 +996,10 @@ test("answers questions inline and reviews external search and replacement detai
   }
   await request("Ask for preferences");
   const card = window.getByTestId("chat-question-activity").first();
+  const heading = window.getByTestId("session-details").getByRole("heading");
   await expect(card).toHaveAttribute("data-status", "pending");
+  await expect(card.getByText("Choose a format")).toBeInViewport({ ratio: 1 });
+  await expect(heading).toBeInViewport({ ratio: 1 });
   await expect(card.getByRole("button", { name: "Approve once" })).toHaveCount(0);
   await expect(card.getByRole("radio", { name: /Text.*Recommended/ })).not.toBeChecked();
   await expect(window.getByRole("button", { name: "Stop", exact: true })).toBeVisible();
@@ -771,6 +1009,7 @@ test("answers questions inline and reviews external search and replacement detai
   await card.getByRole("radio", { name: "JSON" }).press("Space");
   await card.getByRole("checkbox", { name: "Types" }).press("Space");
   await card.getByRole("checkbox", { name: "Tests" }).press("Space");
+  await expect(heading).toBeInViewport({ ratio: 1 });
   await card.getByRole("textbox", { name: "Other answer" }).last().fill("Lint");
   await card.getByRole("textbox", { name: "Your answer" }).first().fill("Release notes");
   await expect(submit).toBeDisabled();
@@ -803,6 +1042,15 @@ test("answers questions inline and reviews external search and replacement detai
   await request("Ask for preferences");
   const second = window.getByTestId("chat-question-activity").last();
   await expect(second).toHaveAttribute("data-status", "pending");
+  await second.getByText("JSON", { exact: true }).click();
+  await expect(heading).toBeInViewport({ ratio: 1 });
+  await window.getByRole("button", { name: "Session details", exact: true }).click();
+  const details = window.getByRole("dialog", { name: "Session details" });
+  const latest = details.getByTestId("run-details").filter({ hasText: "Run 4" });
+  const question = (await client.readConversation(session.id)).activities.at(-1);
+  await expect(latest.getByText(question.id, { exact: true })).toBeInViewport({ ratio: 1 });
+  await expect(details.getByTestId("session-id")).toBeInViewport({ ratio: 1 });
+  await window.keyboard.press("Escape");
   await window.getByRole("button", { name: "Stop", exact: true }).press("Enter");
   await expect(second).toHaveAttribute("data-status", "expired");
   await expect(second.getByRole("button")).toHaveCount(0);
@@ -1232,11 +1480,14 @@ test("selects project Sessions and reconnects to them from a new desktop window"
     clipboard.writeText = (text) => { globalThis.foinaTestClipboardText = text; };
   });
   await expect(window.getByRole("button", { name: "Copy session ID", exact: true })).toHaveCount(0);
-  await window.evaluate(async (id) => {
-    const { activeWorkspace } = await window.foina.getState();
-    await window.foina.copySessionId(activeWorkspace.id, id);
-  }, beta.id);
+  await window.getByRole("button", { name: "Session details", exact: true }).press("Enter");
+  const details = window.getByRole("dialog", { name: "Session details" });
+  await expect(details.getByTestId("session-id")).toHaveText(beta.id);
+  await details.getByRole("button", { name: "Copy session ID", exact: true }).press("Enter");
+  await expect(details.getByRole("status")).toHaveText("Copied");
   await expect.poll(() => app.evaluate(() => globalThis.foinaTestClipboardText)).toBe(beta.id);
+  await window.keyboard.press("Escape");
+  await expect(details).toBeHidden();
 
   await respondToPicker(app, addProject, fixture.second);
   await expect(secondBranch.getByTestId("session-row")).toHaveCount(1);

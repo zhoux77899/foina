@@ -30,6 +30,7 @@ export interface AgentMessages {
   answerTooLong: string;
   submitAnswers: string;
   answerFailed: string;
+  requestHandled: string;
   workspace: string;
   workingDirectory: string;
   externalPath: string;
@@ -85,6 +86,7 @@ export const agentCatalog: Record<AppLanguage, AgentMessages> = {
     skipped: "Skipped", skip: "Skip", undoSkip: "Undo skip", recommended: "Recommended", chooseMultiple: "Select all that apply",
     writeIn: "Other answer", answer: "Your answer", answerTooLong: "Shorten your answer to 4,096 UTF-8 bytes or fewer.",
     submitAnswers: "Submit answers", answerFailed: "Could not send your answers. Try again.",
+    requestHandled: "This request has already been handled or expired.",
     waitingForApproval: "Waiting for your approval…", workspace: "Workspace", workingDirectory: "Working directory",
     externalPath: "Outside the workspace",
     caseSensitive: "Case sensitive",
@@ -134,6 +136,7 @@ export const agentCatalog: Record<AppLanguage, AgentMessages> = {
     skipped: "已跳过", skip: "跳过", undoSkip: "撤销跳过", recommended: "推荐", chooseMultiple: "可多选",
     writeIn: "其他回答", answer: "你的回答", answerTooLong: "请将回答缩短至 4,096 个 UTF-8 字节以内。",
     submitAnswers: "提交回答", answerFailed: "无法提交回答，请重试。",
+    requestHandled: "此请求已处理或已过期。",
     waitingForApproval: "正在等待你的批准…", workspace: "工作区", workingDirectory: "运行目录", externalPath: "工作区外",
     caseSensitive: "区分大小写",
     lineRange: (start, end) => start === undefined ? `读到第 ${end} 行`

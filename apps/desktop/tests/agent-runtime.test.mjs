@@ -180,6 +180,23 @@ test('runs approved tools in order and restores their results without executing 
   const followUp = await client.submitPrompt({ sessionId, requestId: 'use-history', text: 'Reuse prior results' });
   assert.equal((await terminal(observer, sessionId, t.signal, followUp.run.id)).status, 'completed');
   assert.equal((await observer.readConversation(sessionId)).messages.at(-1).text, 'Recovered the approved original.');
+
+  const contested = await client.submitPrompt({ sessionId, requestId: 'conflict', text: 'Leave a pending approval' });
+  const approval = await pending(observer, sessionId, t.signal, 'read_file');
+  const decisions = await Promise.all([
+    client.answerAgentApproval(sessionId, approval.id, 'approve'),
+    observer.answerAgentApproval(sessionId, approval.id, 'deny'),
+  ]);
+  assert.deepEqual(decisions.map(({ status }) => status).sort(), ['accepted', 'stale']);
+  const approved = decisions[0].status === 'accepted';
+  assert.equal((await terminal(observer, sessionId, t.signal, contested.run.id)).status, 'completed');
+  const recorded = (await client.readConversation(sessionId)).activities.at(-1);
+  assert.equal(recorded.id, approval.id);
+  assert.equal(recorded.status, approved ? 'succeeded' : 'denied');
+  const output = await observer.agentOutput(sessionId, approval.id);
+  assert.equal(output?.text, approved ? 'denied content marker' : undefined);
+  const result = provider.requests.filter(({ messages }) => messages.at(-1).role === 'tool').at(-1);
+  assert.equal(result.messages.at(-1).content, approved ? 'denied content marker' : 'The user denied this tool call.');
 });
 
 test('discovers, asks, edits and verifies a repair after four completion reviews in one Run', { timeout: 55_000 }, async (t) => {

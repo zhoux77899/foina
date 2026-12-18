@@ -73,8 +73,8 @@ export function ChatSkills({ workspaceId, messages, disabled, onSelect }: {
       </Popover.Trigger>
       <div ref={portal} />
       <Popover.Portal container={portal}>
-        <Popover.Positioner side="top" align="start" sideOffset={8} className="chat-skills-positioner">
-          <Popover.Popup className="chat-skills-popup" finalFocus={() => selected.current ? false : undefined}>
+        <Popover.Positioner side="top" align="start" sideOffset={8} className="chat-popover-positioner">
+          <Popover.Popup className="chat-popup" finalFocus={() => selected.current ? false : undefined}>
             <Popover.Title className="sr-only">{messages.skills}</Popover.Title>
             {catalog && (
               <>

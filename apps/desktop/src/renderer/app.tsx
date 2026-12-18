@@ -9,7 +9,7 @@ import { AddGlyph, SettingsGlyph } from "./icons";
 import { catalogs, type Messages } from "./messages";
 import { modelKey } from "./model-picker";
 import { ModelSettings } from "./model-settings";
-import { ProjectRow, SessionContent, type ProjectSessions, type WorkspaceTarget } from "./session-navigation";
+import { ProjectRow, SessionOpening, type ProjectSessions, type WorkspaceTarget } from "./session-navigation";
 import { Settings, SettingsSidebar, type SettingsPage } from "./settings";
 import { WorkspaceTabs, type Pane } from "./workspace-tabs";
 
@@ -114,6 +114,7 @@ export function App({ initialState, startupFailed = false }: { initialState: Des
   const inSettings = settingsPage !== null;
   const modelSurface = settingsPage ?? target?.kind;
   const conversationKey = target?.kind === "draft" ? target.draftId : target?.sessionId;
+  const openChat = target?.kind === "session" && target.details.status === "ready" ? target.details.session : undefined;
 
   const updateModels = useCallback((configuration: ModelConfiguration) => {
     modelRequest.current++;
@@ -497,14 +498,14 @@ export function App({ initialState, startupFailed = false }: { initialState: Des
                   pane={pane}
                   setPane={setPane}
                   chatContent={(
-                    target.kind === "session" && target.details.status !== "ready" ? (
-                      <SessionContent target={target} messages={messages}
-                        retry={(workspaceId, sessionId) => void openSession(workspaceId, sessionId)} />
+                    target.kind === "session" && !openChat ? (
+                      <SessionOpening failed={target.details.status === "failed"} messages={messages}
+                        retry={() => void openSession(target.workspaceId, target.sessionId)} />
                     ) : (
                       <Conversation
                         key={conversationKey}
                         workspaceId={target.workspaceId}
-                        sessionId={target.kind === "session" ? target.sessionId : undefined}
+                        session={openChat}
                         configuration={modelConfiguration}
                         messages={messages}
                         composerState={chatComposers.get(conversationKey) ?? emptyComposer}
@@ -521,10 +522,7 @@ export function App({ initialState, startupFailed = false }: { initialState: Des
                         }}
                         openSettings={() => openSettings("model-providers")}
                         settingsShortcutRef={modelSettingsShortcut}
-                      >
-                        <SessionContent target={target} messages={messages}
-                          retry={(workspaceId, sessionId) => void openSession(workspaceId, sessionId)} />
-                      </Conversation>
+                      />
                     )
                   )}
                 />

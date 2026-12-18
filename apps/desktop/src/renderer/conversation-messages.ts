@@ -11,8 +11,15 @@ export interface ConversationMessages {
   models: string;
   chooseModel: string;
   configureModels: string;
-  runBusy: string;
-  runStatus: Record<Exclude<RunStatus, "completed">, string>;
+  sessionDetails: string;
+  sessionId: string;
+  requestId: string;
+  copySessionId: string;
+  sessionIdCopied: string;
+  copyFailed: string;
+  runNumber: (number: number) => string;
+  runBusy: (id: string) => string;
+  runStatus: Record<RunStatus, string>;
   runEndReason: Record<RunEndReason, string>;
   modelFailures: Record<ModelFailure, string>;
   submitFailed: string;
@@ -82,9 +89,12 @@ export const conversationCatalog: Record<AppLanguage, ConversationMessages> = {
     prompt: "Message Foina", send: "Send", stop: "Stop",
     userMessage: "Your message", assistantMessage: "Assistant reply",
     model: "Model", models: "Models", chooseModel: "Choose a model", configureModels: "Model settings",
-    runBusy: "Another request is already running in this chat.",
+    sessionDetails: "Session details", sessionId: "Session ID", requestId: "Request ID", copySessionId: "Copy session ID",
+    sessionIdCopied: "Copied", copyFailed: "Could not copy the session ID.",
+    runNumber: (number) => `Run ${number}`,
+    runBusy: (id) => `Message not sent. Run ${id} was already in progress.`,
     runStatus: {
-      running: "Generating a reply…",
+      running: "Generating a reply…", completed: "Completed",
       failed: "Run failed", canceled: "Run canceled", interrupted: "Run interrupted",
     },
     runEndReason: {
@@ -137,9 +147,12 @@ export const conversationCatalog: Record<AppLanguage, ConversationMessages> = {
     prompt: "给 Foina 发消息", send: "发送", stop: "停止",
     userMessage: "你的消息", assistantMessage: "助手回复",
     model: "模型", models: "模型", chooseModel: "选择模型", configureModels: "模型设置",
-    runBusy: "这个聊天中已有一个请求在运行。",
+    sessionDetails: "会话详情", sessionId: "会话 ID", requestId: "请求 ID", copySessionId: "复制会话 ID",
+    sessionIdCopied: "已复制", copyFailed: "无法复制会话 ID。",
+    runNumber: (number) => `第 ${number} 次运行`,
+    runBusy: (id) => `消息未发送。当时已有任务在运行（${id}）。`,
     runStatus: {
-      running: "正在生成回复…",
+      running: "正在生成回复…", completed: "已完成",
       failed: "运行失败", canceled: "运行已取消", interrupted: "运行已中断",
     },
     runEndReason: {

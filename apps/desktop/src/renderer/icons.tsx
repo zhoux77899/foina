@@ -7,8 +7,10 @@ import {
   ArtificialIntelligence02Icon,
   BubbleChatIcon,
   Cancel01Icon,
+  Copy01Icon,
   FolderClosedIcon,
   FolderOpenIcon,
+  InformationCircleIcon,
   Layout01Icon,
   Settings02Icon,
   StopIcon,
@@ -60,6 +62,14 @@ export function StopGlyph(props: IconProps) {
 
 export function ChatGlyph() {
   return <Glyph icon={BubbleChatIcon} />;
+}
+
+export function InfoGlyph() {
+  return <Glyph icon={InformationCircleIcon} />;
+}
+
+export function CopyGlyph() {
+  return <Glyph icon={Copy01Icon} />;
 }
 
 export function EditorGlyph() {

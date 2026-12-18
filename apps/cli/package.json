@@ -1,0 +1,18 @@
+{
+  "name": "@foina/cli",
+  "version": "0.0.0",
+  "private": true,
+  "bin": { "foina": "./out/foina.mjs" },
+  "engines": { "node": ">=22.19.0" },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "bun build src/index.ts --target=node --external @earendil-works/pi-tui --outfile out/foina.mjs && bun build ../../packages/runtime/src/worker.ts --target=node --outfile out/runtime.mjs"
+  },
+  "dependencies": {
+    "@earendil-works/pi-tui": "1.8.0"
+  },
+  "devDependencies": {
+    "@types/node": "^24",
+    "typescript": "^7.0.2"
+  }
+}

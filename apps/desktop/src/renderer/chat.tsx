@@ -1,11 +1,12 @@
-import { Fragment, useEffect, useId, useLayoutEffect, useRef, useState, type Ref } from "react";
+import { Fragment, useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type Ref } from "react";
 import type { AgentActivity } from "../../../../packages/runtime/src/agent";
-import type { ConversationSnapshot, ConversationUpdate, ModelConfiguration, ModelRef, Run, SubmitResult } from "../../../../packages/runtime/src/conversation";
+import { applyConversationUpdate, type ConversationSnapshot, type ModelConfiguration, type ModelRef, type Run, type SubmitResult } from "../../../../packages/runtime/src/conversation";
 import type { SessionSummary } from "../shared/desktop";
 import { ChatActivity } from "./chat-activity";
 import { Button, IconButton } from "./board-ui/buttons";
 import { Textarea } from "./board-ui/textarea";
 import { ChatErrorCard } from "./chat-error-card";
+import { ChatHeading } from "./chat-heading";
 import { ChatSkills } from "./chat-skills";
 import { SendGlyph, StopGlyph } from "./icons";
 import type { Messages } from "./messages";
@@ -13,50 +14,24 @@ import { ModelPicker } from "./model-picker";
 
 export type ChatComposer = { text: string; draftModel?: ModelRef; sending?: boolean };
 
-function applyUpdate(previous: ConversationSnapshot | null, event: ConversationUpdate): ConversationSnapshot | null {
-  if (event.type === "snapshot") return event.snapshot;
-  if (!previous || event.sequence <= previous.sequence) return previous;
-  const snapshot = { ...previous, sequence: event.sequence };
-  switch (event.type) {
-    case "title": return { ...snapshot, session: { ...snapshot.session, title: event.title } };
-    case "model": return { ...snapshot, model: event.model };
-    case "activity": return {
-      ...snapshot,
-      activities: snapshot.activities.some(({ id }) => id === event.activity.id)
-        ? snapshot.activities.map((activity) => activity.id === event.activity.id ? event.activity : activity)
-        : [...snapshot.activities, event.activity],
-    };
-    case "message": return {
-      ...snapshot,
-      messages: snapshot.messages.some(({ id }) => id === event.message.id)
-        ? snapshot.messages : [...snapshot.messages, event.message],
-    };
-    case "text": return {
-      ...snapshot,
-      messages: snapshot.messages.map((message) => message.id === event.messageId
-        ? { ...message, text: message.text + event.text } : message),
-    };
-    case "run": return {
-      ...snapshot,
-      runs: snapshot.runs.some((run) => run.id === event.run.id)
-        ? snapshot.runs.map((run) => run.id === event.run.id ? event.run : run)
-        : [...snapshot.runs, event.run],
-      messages: [...snapshot.messages, ...event.messages.filter(
-        (message) => !snapshot.messages.some((existing) => existing.id === message.id),
-      )],
-    };
-  }
+const questionScroll = { block: "start", container: "nearest" } as const;
+
+function followsLatest(section: HTMLElement, question: HTMLElement | null) {
+  if (section.scrollHeight - section.scrollTop - section.clientHeight < 48) return true;
+  if (!question) return false;
+  // Reflow can move the form in the timeline while its first question stays in place.
+  const top = question.getBoundingClientRect().top - section.getBoundingClientRect().top;
+  return Math.abs(top - parseFloat(getComputedStyle(question).scrollMarginBlockStart)) < 1;
 }
 
 export function Conversation({
-  workspaceId, sessionId, configuration, messages, children, composerState, onInput, onDraftModel, submitPrompt,
+  workspaceId, session, configuration, messages, composerState, onInput, onDraftModel, submitPrompt,
   onAccepted, onTitle, openSettings, settingsShortcutRef, refreshModels,
 }: {
   workspaceId: string;
-  sessionId?: string;
+  session?: SessionSummary;
   configuration: ModelConfiguration | null;
   messages: Messages;
-  children: React.ReactNode;
   composerState: ChatComposer;
   onInput: (text: string) => void;
   onDraftModel: (model: ModelRef) => void;
@@ -68,6 +43,7 @@ export function Conversation({
   refreshModels: () => void;
 }) {
   const textLabel = useId();
+  const sessionId = session?.id;
   const { text, draftModel, sending = false } = composerState;
   const [snapshot, setSnapshot] = useState<ConversationSnapshot | null>(null);
   const [changingModel, setChangingModel] = useState(false);
@@ -77,6 +53,7 @@ export function Conversation({
   const timeline = useRef<HTMLDivElement>(null);
   const composer = useRef<HTMLDivElement>(null);
   const pinned = useRef(true);
+  const pendingQuestion = useRef<HTMLLIElement>(null);
   const titleObserver = useRef(onTitle);
   useLayoutEffect(() => { titleObserver.current = onTitle; }, [onTitle]);
 
@@ -105,7 +82,7 @@ export function Conversation({
       } else if (update.type === "run" && update.run.status !== "running") {
         refreshModels();
       }
-      setSnapshot((previous) => applyUpdate(previous, update));
+      setSnapshot((previous) => applyConversationUpdate(previous, update));
     });
     void window.foina.startObservation(workspaceId, sessionId, observationId).catch(() => retry("unavailable"));
     return () => {
@@ -116,10 +93,14 @@ export function Conversation({
     };
   }, [workspaceId, sessionId, reconnect, refreshModels]);
 
-  useLayoutEffect(() => {
+  const followLatest = useCallback(() => {
     const container = timeline.current;
-    if (container && pinned.current) container.scrollTop = container.scrollHeight;
-  }, [snapshot]);
+    if (!container || !pinned.current) return;
+    if (pendingQuestion.current) pendingQuestion.current.scrollIntoView(questionScroll);
+    else container.scrollTop = container.scrollHeight;
+  }, []);
+
+  useLayoutEffect(followLatest, [snapshot, followLatest]);
 
   useLayoutEffect(() => {
     const container = timeline.current;
@@ -128,7 +109,7 @@ export function Conversation({
 
     const reserveComposerSpace = () => {
       container.style.setProperty("--composer-height", `${footer.getBoundingClientRect().height}px`);
-      if (pinned.current) container.scrollTop = container.scrollHeight;
+      followLatest();
     };
 
     reserveComposerSpace();
@@ -136,7 +117,7 @@ export function Conversation({
     observer.observe(container, { box: "border-box" });
     observer.observe(footer, { box: "border-box" });
     return () => observer.disconnect();
-  }, []);
+  }, [followLatest]);
 
   const selected = draftModel ?? snapshot?.model ?? configuration?.recentModel ?? null;
   const runs = snapshot?.runs ?? [];
@@ -173,7 +154,7 @@ export function Conversation({
           ? { ...previous, runs: [...previous.runs, result.run] }
           : previous);
       } else {
-        setNotice(result.status === "busy" ? { kind: "status", message: messages.runBusy }
+        setNotice(result.status === "busy" ? { kind: "status", message: messages.runBusy(result.runId) }
           : { kind: "error", message: messages.modelFailures[result.reason] });
       }
     } catch {
@@ -207,18 +188,22 @@ export function Conversation({
   const pending = liveActivities.find((activity) => activity.runId === active?.id && activity.status === "pending");
   const latestUser = messageList.find((message) => message.id === latest?.userMessageId);
   const canRetry = latest && latest.status !== "completed" && latest.status !== "running";
+  const waiting = pending && {
+    id: pending.id, runId: pending.runId,
+    status: pending.kind === "question" ? messages.agent.waitingForAnswer : messages.agent.waitingForApproval,
+  };
   const composerStatus = notice?.kind === "status" ? notice.message
-    : pending?.kind === "question" ? messages.agent.waitingForAnswer
-    : pending ? messages.agent.waitingForApproval : active && !notice ? messages.runStatus.running : null;
+    : waiting?.status ?? (active && !notice ? messages.runStatus.running : null);
   const reconnectButton = offline && (
     <Button className="action" onClick={() => setReconnect((current) => current + 1)}>{messages.retry}</Button>
   );
   return (
     <div className="conversation" data-testid="conversation">
-      {children}
+      {session && (
+        <ChatHeading workspaceId={workspaceId} session={session} runs={runs} waiting={waiting} messages={messages} />
+      )}
       <div className="conversation-scroll" data-testid="conversation-scroll" ref={timeline} onScroll={(event) => {
-        const section = event.currentTarget;
-        pinned.current = section.scrollHeight - section.scrollTop - section.clientHeight < 48;
+        pinned.current = followsLatest(event.currentTarget, pendingQuestion.current);
       }}>
         <ol className="conversation-messages" data-testid="conversation-messages">
           {messageList.map((message) => {
@@ -239,6 +224,7 @@ export function Conversation({
                 {sessionId && activities?.map((activity) => (
                   <ChatActivity key={activity.id} activity={activity} messages={messages.agent}
                     workspaceId={workspaceId} workspacePath={snapshot?.session.workspacePath ?? ""} sessionId={sessionId}
+                    questionRef={pending?.id === activity.id ? pendingQuestion : undefined}
                     canAnswer={pending?.id === activity.id && !offline} />
                 ))}
                 {activities && runEnd && <li className="conversation-message">{runEnd}</li>}

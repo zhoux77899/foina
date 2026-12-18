@@ -134,6 +134,41 @@ export type ConversationEvent = { sequence: number } & (
 
 export type ConversationUpdate = { type: 'snapshot'; snapshot: ConversationSnapshot } | ConversationEvent
 
+export function applyConversationUpdate(previous: ConversationSnapshot | null, event: ConversationUpdate): ConversationSnapshot | null {
+  if (event.type === 'snapshot') return event.snapshot
+  if (!previous || event.sequence <= previous.sequence) return previous
+  const snapshot = { ...previous, sequence: event.sequence }
+  switch (event.type) {
+    case 'title': return { ...snapshot, session: { ...snapshot.session, title: event.title } }
+    case 'model': return { ...snapshot, model: event.model }
+    case 'activity': return {
+      ...snapshot,
+      activities: snapshot.activities.some(({ id }) => id === event.activity.id)
+        ? snapshot.activities.map((activity) => activity.id === event.activity.id ? event.activity : activity)
+        : [...snapshot.activities, event.activity],
+    }
+    case 'message': return {
+      ...snapshot,
+      messages: snapshot.messages.some(({ id }) => id === event.message.id)
+        ? snapshot.messages : [...snapshot.messages, event.message],
+    }
+    case 'text': return {
+      ...snapshot,
+      messages: snapshot.messages.map((message) => message.id === event.messageId
+        ? { ...message, text: message.text + event.text } : message),
+    }
+    case 'run': return {
+      ...snapshot,
+      runs: snapshot.runs.some((run) => run.id === event.run.id)
+        ? snapshot.runs.map((run) => run.id === event.run.id ? event.run : run)
+        : [...snapshot.runs, event.run],
+      messages: [...snapshot.messages, ...event.messages.filter(
+        (message) => !snapshot.messages.some((existing) => existing.id === message.id),
+      )],
+    }
+  }
+}
+
 export type SubmitPrompt = { requestId: string; text: string; model?: ModelRef; retryRunId?: string } & (
   | { sessionId: string }
   | { workspacePath: string }
