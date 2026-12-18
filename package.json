@@ -2,13 +2,15 @@
   "name": "foina",
   "private": true,
   "packageManager": "bun@1.4.5",
-  "workspaces": ["apps/desktop", "packages/runtime"],
+  "workspaces": ["apps/cli", "apps/desktop", "packages/runtime"],
   "scripts": {
     "setup:desktop": "bun --filter @foina/desktop setup",
     "dev": "bun --filter @foina/desktop dev",
     "start": "bun --filter @foina/desktop start",
+    "cli": "bun run build:cli && node apps/cli/out/foina.mjs",
+    "build:cli": "bun --filter @foina/cli build",
     "typecheck": "bun --filter '@foina/*' typecheck",
-    "build": "bun --filter @foina/desktop build",
-    "test": "bun test packages/runtime/tests && bun run build && bun --filter @foina/desktop test"
+    "build": "bun run build:cli && bun --filter @foina/desktop build",
+    "test": "bun test packages/runtime/tests apps/cli/tests && bun run build && bun --filter @foina/desktop test"
   }
 }

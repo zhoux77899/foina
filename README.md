@@ -5,7 +5,7 @@
   <img src="apps/desktop/resources/foina.png" width="64" height="64" alt="Foina leaping stone marten">
 </picture>
 
-Foina is an independent agent harness for developers, named after the stone marten (*Martes foina*). Open a local workspace in the desktop app and chat with an agent.
+Foina is an independent agent harness for developers, named after the stone marten (*Martes foina*). Start a conversation in the desktop app or terminal and continue it in either one, even while a reply is streaming.
 
 ## Run the desktop app
 
@@ -45,19 +45,66 @@ Open **Settings** and go to **Model Providers**. Choose **Sign in with ChatGPT**
 
 Add the model IDs you want to use, or select **Fetch model list** when the server supports discovery. On a provider or signed-in account, expand **Connection check** and choose **Check connection** to make a short test request. The check can use provider or subscription quota. Open a chat and select a model beside the send button to start chatting.
 
-### Local data
+## Run the CLI
 
-On Windows the Runtime stores its database and protected credentials in `%LOCALAPPDATA%\foina`. On macOS the directory is `~/Library/Application Support/Foina/runtime`. On Linux it is `${XDG_DATA_HOME:-~/.local/share}/foina/runtime`. Custom provider definitions are in `~/.foina/providers.json`. Credentials are saved separately in the Runtime directory with access limited to the current OS user.
+The CLI uses the models you configure in [desktop settings](#connect-a-model). It starts the local Runtime when needed, so you can leave the desktop app closed.
 
-On Windows, the first launch after upgrade copies the existing Session database from `%LOCALAPPDATA%\Foina Runtime` to the new location. If the older Runtime is still running, use the Command line column in Task Manager's Details view to find the process whose `runtime.js --directory` argument points to the old directory. Stop that process, then retry. The older database remains available as a backup.
+With Node.js and Bun installed, run these commands from the repository root.
+
+```sh
+bun install --frozen-lockfile
+bun run cli
+```
+
+Foina opens a full-screen chat in your terminal. The first message saves the Session. When you exit, Foina restores the terminal screen and any active Run continues.
+
+Use `list` to see saved Sessions or `join` to choose one. Both commands use the current directory by default. To find a desktop Session, set `--workspace` to the exact folder you opened in the app, even if it's a subfolder of a Git repository.
+
+```sh
+bun run cli list
+bun run cli join
+bun run cli --workspace ./apps/desktop list
+```
+
+To open a Session directly, run `bun run cli join <session-id>` with its full ID. You can copy the ID from **Session details** beside the desktop chat title. The panel also shows each Run ID and its status.
+
+When you join, the CLI shows the saved conversation and follows the active Run. To see a new CLI Session in an expanded desktop project, collapse and reopen the project.
+
+For repeated launches, build once with `bun run build:cli` and run `node apps/cli/out/foina.mjs` with the same arguments. The CLI package exposes this entry point as `foina`.
+
+| Action | Keys or command |
+| --- | --- |
+| Send a message or insert a newline | Enter or Ctrl+J |
+| Recall a previous message | Up or Down in the editor |
+| Scroll through the conversation | Page Up or Page Down |
+| Jump to the start or end of the conversation | Ctrl+Home or Ctrl+End |
+| Start a draft or switch Sessions | `/new`, `/join`, or `/join <session-id>` |
+| Choose the model for the next Run | `/model` |
+| Review an Approval or a Question | Up and Down to move, Enter to choose, Space to toggle multiple choices |
+| Close a menu or return to a pending request | Esc or Tab |
+| Stop the active Run from either client | Esc outside a menu or `/cancel` |
+| Inspect a saved tool result | `/output <activity-id>` |
+| Leave the Run active and disconnect | `/exit` or Ctrl+C with an empty editor |
+
+The first valid decision from either client wins. You can write an answer, choose options or skip each question, then review and submit the batch. If a request arrives while you type, press Tab to respond without losing your draft. A busy Session keeps running the accepted request. Submit your draft after it finishes.
+
+With redirected input or output, the CLI reads one message or command per line and streams plain text. Use `/model` to list choices and `/model 1` to select the first. Use `/approve <activity-id>` or `/deny <activity-id>` for one displayed tool call. For a batch of two questions, `/answer <activity-id> [{"selected":[0]},{"skipped":true}]` chooses the first option and skips the second. At end of input the CLI follows the Run until it finishes or needs another decision. Rejoin to respond. Use `//` to start a message with a literal slash.
+
+## Local data
+
+The Runtime stores credentials separately from the Session database and restricts access to the current OS user. Foina reads custom provider definitions from `~/.foina/providers.json`.
+
+| Platform | Runtime directory |
+| --- | --- |
+| Windows | `%LOCALAPPDATA%\foina` |
+| macOS | `~/Library/Application Support/Foina/runtime` |
+| Linux | `${XDG_DATA_HOME:-~/.local/share}/foina/runtime` |
 
 Reopening a chat while the Runtime is still running restores pending questions and approvals. Stopping the Run or restarting the Runtime expires pending requests. Submitted answers remain in the chat.
 
-If the app reports an earlier Runtime is still running after upgrading, stop the process with the `runtime.js --directory` argument for your current Runtime directory and retry. The new Runtime opens the existing Session database.
+## Verify both clients
 
-## Verify the desktop app
-
-After setup, run these checks from the repository root. The tests exercise isolated Runtime directories and real Electron windows. A local test server pauses model replies to check streaming, cancellation, and follow-ups without network credentials.
+After desktop setup, run these checks from the repository root. A local test server pauses replies while a real CLI process and Electron window take turns in one isolated Runtime. The tests cover streaming, cancellation, questions, approvals and follow-ups without live model credentials.
 
 ```sh
 bun run typecheck
@@ -68,7 +115,9 @@ For just the build step, run `bun run build`. To try the native folder picker, l
 
 ## Architecture
 
-The local Foina Runtime owns Session storage and stays running after the desktop closes. The desktop and planned CLI use the same Foina application interface for Sessions and Runs. The Runtime drives the agent loop and uses a Foina adapter backed by Pi's `pi-ai` for model access. [Local Runtime and Session storage](docs/adr/0001-local-runtime-and-session-storage.md) · [Conversation and Run persistence](docs/adr/0002-persist-conversations-in-sqlite.md) · [Agent tool execution](docs/adr/0003-own-agent-tool-execution-in-the-runtime.md) · [Run review and project scope](docs/adr/0004-review-run-completion-and-use-project-scope.md) · [File tools and questions during a Run](docs/adr/0005-extend-file-tools-and-ask-questions-during-a-run.md) · [Pi upstream](https://github.com/earendil-works/pi)
+Both clients use the [same application interface](packages/runtime/src/client.ts) and build the [same Runtime entry point](packages/runtime/src/worker.ts). The Runtime owns Session storage, drives the [agent loop](packages/runtime/src/run-service.ts) and uses a Foina adapter backed by Pi's `pi-ai` for model access. The CLI uses `pi-tui` for terminal interaction. After changing the loop, rebuild both clients and restart the existing Runtime to load the new code. See [how the clients share a Session](docs/adr/0006-share-session-execution-and-observation-across-clients.md).
+
+[Local Runtime and Session storage](docs/adr/0001-local-runtime-and-session-storage.md) · [Conversation and Run persistence](docs/adr/0002-persist-conversations-in-sqlite.md) · [Agent tool execution](docs/adr/0003-own-agent-tool-execution-in-the-runtime.md) · [Run review and project scope](docs/adr/0004-review-run-completion-and-use-project-scope.md) · [File tools and questions during a Run](docs/adr/0005-extend-file-tools-and-ask-questions-during-a-run.md) · [Pi upstream](https://github.com/earendil-works/pi)
 
 ## Contributing
 

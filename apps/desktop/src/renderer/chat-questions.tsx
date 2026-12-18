@@ -1,4 +1,4 @@
-import { useId, useLayoutEffect, useRef, useState } from "react";
+import { useId, useLayoutEffect, useRef, useState, type Ref } from "react";
 import type { AgentAnswer, AgentQuestion, AgentQuestionActivity } from "../../../../packages/runtime/src/agent";
 import type { AgentMessages } from "./agent-messages";
 import { Button } from "./board-ui/buttons";
@@ -58,7 +58,8 @@ function QuestionField({ question, draft, messages, disabled, onChange }: {
   );
 }
 
-export function QuestionActivity({ activity, messages, workspaceId, sessionId, canAnswer }: {
+export function QuestionActivity({ ref, activity, messages, workspaceId, sessionId, canAnswer }: {
+  ref?: Ref<HTMLLIElement>;
   activity: AgentQuestionActivity;
   messages: AgentMessages;
   workspaceId: string;
@@ -67,11 +68,11 @@ export function QuestionActivity({ activity, messages, workspaceId, sessionId, c
 }) {
   const titleId = useId();
   const [drafts, setDrafts] = useState<Draft[]>(() => activity.questions.map(() => ({ selected: [], text: "", skipped: false })));
-  const [state, setState] = useState<"idle" | "sending" | "error">("idle");
+  const [state, setState] = useState<"idle" | "sending" | "stale" | "error">("idle");
   const sending = useRef(false);
   const status = useRef<HTMLSpanElement>(null);
   const pending = activity.status === "pending";
-  const disabled = !canAnswer || state === "sending";
+  const disabled = !canAnswer || state === "sending" || state === "stale";
   const complete = drafts.every(({ skipped, selected, text }) => skipped
     || ((selected.length > 0 || text.trim().length > 0) && !tooLong(text)));
 
@@ -89,7 +90,8 @@ export function QuestionActivity({ activity, messages, workspaceId, sessionId, c
       skipped ? { skipped: true } : { selected, ...(text.trim() && { text }) });
     try {
       // The observation stream shows the first accepted answers, including those from another client.
-      await window.foina.answerAgentQuestion(workspaceId, sessionId, activity.id, answers);
+      const result = await window.foina.answerAgentQuestion(workspaceId, sessionId, activity.id, answers);
+      if (result.status === "stale") setState("stale");
     } catch {
       sending.current = false;
       setState("error");
@@ -97,7 +99,7 @@ export function QuestionActivity({ activity, messages, workspaceId, sessionId, c
   }
 
   return (
-    <li className="chat-activity" data-status={activity.status} data-testid="chat-question-activity">
+    <li ref={ref} className="chat-activity chat-question" data-status={activity.status} data-testid="chat-question-activity">
       <section className="activity-body" aria-labelledby={titleId}>
         <div className="activity-heading">
           <h2 id={titleId}>{messages.questions}</h2>
@@ -133,6 +135,7 @@ export function QuestionActivity({ activity, messages, workspaceId, sessionId, c
             {state === "error" && <p role="alert">{messages.answerFailed}</p>}
           </div>
         )}
+        {state === "stale" && <p className="activity-meta" role="status">{messages.requestHandled}</p>}
       </section>
     </li>
   );

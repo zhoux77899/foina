@@ -104,7 +104,7 @@ async function terminalRun(client, accepted, signal) {
   assert.fail('Conversation observation ended before its Run settled');
 }
 
-test('deduplicates drafts, preserves partial output, and recovers an interrupted Run', { timeout: 45_000 }, async (t) => {
+async function createConversationFixture(t) {
   const directory = await mkdtemp(join(tmpdir(), 'foina-conversation-runtime-'));
   const runtime = createRuntimeFixture(join(directory, 'runtime'));
   const provider = await createProvider();
@@ -120,18 +120,67 @@ test('deduplicates drafts, preserves partial output, and recovers an interrupted
   const project = join(directory, 'project');
   await mkdir(project);
   const workspacePath = await realpath(project);
-  const { client, observer } = runtime;
-  const missing = await client.submitPrompt({ workspacePath, text: 'Needs model', requestId: 'no-model' });
-  assert.deepEqual(missing, { status: 'failed', reason: 'model-required' });
-  assert.deepEqual(await observer.listSessions(workspacePath), []);
+  return { runtime, provider, workspacePath };
+}
 
+async function configureModel(client, provider) {
   const result = await client.modelCommand({ action: 'save-provider', provider: {
     label: 'Local fixture', protocol: 'openai-completions', baseUrl: provider.baseUrl, auth: 'none',
     models: [{ id: 'fixture-model', label: 'Fixture model' }, { id: 'alternate-model', label: 'Alternate model' }],
   } });
   assert.equal(result.status, 'configuration');
   const connection = result.configuration.connections.find(({ label }) => label === 'Local fixture');
-  const model = { connectionId: connection.id, modelId: 'fixture-model' };
+  return { connectionId: connection.id, modelId: 'fixture-model' };
+}
+
+test('competing clients share one active Run and one outcome when cancellation races completion', { timeout: 25_000 }, async (t) => {
+  const { runtime, provider, workspacePath } = await createConversationFixture(t);
+  const { client, observer } = runtime;
+  const model = await configureModel(client, provider);
+  const { id: sessionId } = await client.createSession(workspacePath, 'Contested Session');
+  const stream = observer.observeConversation(sessionId, t.signal)[Symbol.asyncIterator]();
+  await nextMatching(stream, (event) => event.type === 'snapshot');
+  const prompts = ['Pause this reply', 'Interrupt this reply'];
+  const results = await Promise.all([client, observer].map((source, index) => source.submitPrompt({
+    sessionId, model, text: prompts[index], requestId: String(index),
+  })));
+  const winner = results.findIndex(({ status }) => status === 'accepted');
+  assert.notEqual(winner, -1);
+  const accepted = results[winner];
+  const id = accepted.run.id;
+  assert.deepEqual(results[1 - winner], { status: 'busy', runId: id });
+  await nextMatching(stream, (event) => event.type === 'text' && event.text === 'Partial reply');
+  assert.deepEqual(provider.requests.map((messages) => originalRequest(messages.at(-1).content)), [prompts[winner]]);
+  assert.deepEqual((await client.readConversation(sessionId)).messages.map(({ text }) => text), [prompts[winner], 'Partial reply']);
+
+  const cancellation = observer.cancelRun(sessionId, id);
+  provider.complete(prompts[winner]);
+  const canceled = await cancellation;
+  const first = await nextMatching(stream, (event) => event.type === 'run');
+  assert.equal(first.run.id, id);
+  assert.equal(first.run.status, canceled ? 'canceled' : 'completed');
+  assert.deepEqual((await client.readConversation(sessionId)).runs, [first.run]);
+
+  const next = await client.submitPrompt({ sessionId, text: 'Slow first reply', requestId: 'next' });
+  assert.equal(next.status, 'accepted');
+  await provider.waitForPause('Slow first reply', t.signal);
+  assert.equal(await observer.cancelRun(sessionId, id), false);
+  provider.complete('Slow first reply');
+  const started = await nextMatching(stream, (event) => event.type === 'run');
+  assert.deepEqual(started.run, next.run);
+  const ended = await nextMatching(stream, (event) => event.type === 'run');
+  assert.deepEqual(ended.run, { ...next.run, status: 'completed' });
+  await stream.return();
+  assert.deepEqual((await client.readConversation(sessionId)).runs, [first.run, ended.run]);
+});
+
+test('deduplicates drafts, preserves partial output, and recovers an interrupted Run', { timeout: 45_000 }, async (t) => {
+  const { runtime, provider, workspacePath } = await createConversationFixture(t);
+  const { client, observer } = runtime;
+  const missing = await client.submitPrompt({ workspacePath, text: 'Needs model', requestId: 'no-model' });
+  assert.deepEqual(missing, { status: 'failed', reason: 'model-required' });
+  assert.deepEqual(await observer.listSessions(workspacePath), []);
+  const model = await configureModel(client, provider);
   const opening = { workspacePath, text: 'Remember cedar', requestId: 'draft', model };
   const [accepted, repeated] = await Promise.all([client.submitPrompt(opening), observer.submitPrompt(opening)]);
   assert.equal(accepted.status, 'accepted');

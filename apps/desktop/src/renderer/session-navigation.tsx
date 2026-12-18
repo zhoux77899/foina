@@ -116,31 +116,17 @@ export function ProjectRow({ workspace, branch, selectedSessionId, messages, tog
   );
 }
 
-export function SessionContent({ target, messages, retry }: {
-  target: WorkspaceTarget;
+export function SessionOpening({ failed, messages, retry }: {
+  failed: boolean;
   messages: Messages;
-  retry: (workspaceId: string, sessionId: string) => void;
+  retry: () => void;
 }) {
-  if (target.kind === "draft") return null;
-
-  switch (target.details.status) {
-    case "ready":
-      return (
-        <div className="chat-heading" data-testid="session-details">
-          <h1>{target.details.session.title}</h1>
-        </div>
-      );
-    case "failed":
-      return (
-        <div className="session-details session-open-error">
-          <ChatErrorCard message={messages.chatOpenError}>
-            <Button className="action" onClick={() => retry(target.workspaceId, target.sessionId)}>
-              {messages.retry}
-            </Button>
-          </ChatErrorCard>
-        </div>
-      );
-    case "loading":
-      return <p className="session-details session-feedback" role="status">{messages.openingChat}</p>;
-  }
+  if (!failed) return <p className="session-details session-feedback" role="status">{messages.openingChat}</p>;
+  return (
+    <div className="session-details session-open-error">
+      <ChatErrorCard message={messages.chatOpenError}>
+        <Button className="action" onClick={retry}>{messages.retry}</Button>
+      </ChatErrorCard>
+    </div>
+  );
 }
