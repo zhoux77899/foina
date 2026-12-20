@@ -86,9 +86,13 @@ For repeated launches, build once with `bun run build:cli` and run `node apps/cl
 | Inspect a saved tool result | `/output <activity-id>` |
 | Leave the Run active and disconnect | `/exit` or Ctrl+C with an empty editor |
 
-The first valid decision from either client wins. You can write an answer, choose options or skip each question, then review and submit the batch. If a request arrives while you type, press Tab to respond without losing your draft. A busy Session keeps running the accepted request. Submit your draft after it finishes.
+The first valid decision from either client wins. You can write an answer, choose options or skip each question, then review and submit the batch. If a request arrives while you type, press Tab to respond without losing your draft.
 
-With redirected input or output, the CLI reads one message or command per line and streams plain text. Use `/model` to list choices and `/model 1` to select the first. Use `/approve <activity-id>` or `/deny <activity-id>` for one displayed tool call. For a batch of two questions, `/answer <activity-id> [{"selected":[0]},{"skipped":true}]` chooses the first option and skips the second. At end of input the CLI follows the Run until it finishes or needs another decision. Rejoin to respond. Use `//` to start a message with a literal slash.
+If the desktop and CLI send messages to the same idle Session at once, only one enters the conversation. The other client shows the active Run ID and follows the reply. The desktop and interactive CLI keep your unsent message in the editor and remind you when you can send it. Foina never sends it automatically. If you already started typing another message in the CLI, press Up at the start of the first line to recall the unsent one.
+
+With redirected input or output, the CLI reads one message or command per line and streams plain text. Use `/model` to list choices and `/model 1` to select the first. Use `/approve <activity-id>` or `/deny <activity-id>` for one displayed tool call. For a batch of two questions, `/answer <activity-id> [{"selected":[0]},{"skipped":true}]` chooses the first option and skips the second. Use `//` to start a message with a literal slash.
+
+At the end of input, the CLI normally follows the Run until it finishes or needs another decision. If the Session was busy when you sent a message, the CLI prints the active Run ID immediately and exits with code `1` at the end of input without waiting for that Run. Keep input open to follow the reply, or rejoin with `bun run cli join <session-id>`. An explicit `/exit` disconnects with code `0`.
 
 ## Local data
 
@@ -104,7 +108,7 @@ Reopening a chat while the Runtime is still running restores pending questions a
 
 ## Verify both clients
 
-After desktop setup, run these checks from the repository root. A local test server pauses replies while a real CLI process and Electron window take turns in one isolated Runtime. The tests cover streaming, cancellation, questions, approvals and follow-ups without live model credentials.
+After desktop setup, run these checks from the repository root. A real CLI process and Electron window share an isolated Runtime. A local test server pauses replies so the tests can submit competing messages, reconnect during streaming and race cancellation against completion. The tests also cover questions, approvals and follow-ups without live model credentials.
 
 ```sh
 bun run typecheck

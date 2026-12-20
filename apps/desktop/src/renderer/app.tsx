@@ -183,7 +183,7 @@ export function App({ initialState, startupFailed = false }: { initialState: Des
     setChatComposers((previous) => {
       const composer = update(previous.get(key) ?? emptyComposer);
       const next = new Map(previous);
-      if (composer.text || composer.draftModel || composer.sending) next.set(key, composer);
+      if (composer.text || composer.draftModel || composer.sending || composer.busyRunId) next.set(key, composer);
       else next.delete(key);
       return next;
     });
@@ -199,7 +199,9 @@ export function App({ initialState, startupFailed = false }: { initialState: Des
       ? previous.id : crypto.randomUUID();
     const request = { id, text, retryRunId, modelKey: keyForModel, sending: true };
     chatRequests.current.set(key, request);
-    updateComposer(key, (composer) => ({ ...composer, draftModel: sessionId ? undefined : model, sending: true }));
+    updateComposer(key, (composer) => ({
+      ...composer, draftModel: sessionId ? undefined : model, sending: true, busyRunId: undefined,
+    }));
 
     let result: SubmitResult | undefined;
     try {
@@ -212,6 +214,7 @@ export function App({ initialState, startupFailed = false }: { initialState: Des
       updateComposer(key, (composer) => ({
         text: accepted && !retryRunId && composer.text === text ? "" : composer.text,
         draftModel: accepted && !sessionId ? undefined : composer.draftModel,
+        busyRunId: result?.status === "busy" ? result.runId : undefined,
         sending: false,
       }));
     }

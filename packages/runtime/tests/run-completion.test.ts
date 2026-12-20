@@ -260,3 +260,47 @@ test('canceling during review wins over a late continuation', async () => {
     await run.close()
   }
 })
+
+test('late output and repeated cancellation of an old Run leave the next Run untouched', async () => {
+  const releaseOld = Promise.withResolvers<void>()
+  const releaseNext = Promise.withResolvers<void>()
+  let attemptedLateOutput = false
+  const run = await fixture(async ({ messages, tools }, _signal, emit) => {
+    if (!tools.length) return answer(emit, '{"decision":"finish"}')
+    const old = messages.at(-1)?.text.endsWith('First request')
+    const prefix = old ? 'Partial reply' : 'New'
+    const suffix = old ? ' late text' : ' reply'
+    emit({ type: 'text', delta: prefix })
+    // Simulate a provider that keeps streaming after its abort signal fires.
+    await (old ? releaseOld : releaseNext).promise
+    if (old) attemptedLateOutput = true
+    emit({ type: 'text', delta: suffix })
+    return { role: 'assistant', text: prefix + suffix, calls: [], stopReason: 'stop' }
+  })
+  const waitForText = (text: string) => until(() => run.snapshot().messages.find((message) => message.text === text))
+  try {
+    const oldId = await run.submit('First request')
+    await waitForText('Partial reply')
+    expect(await run.cancel(oldId)).toBe(true)
+    const canceled = await run.waitForEnd(oldId)
+    expect(canceled.status).toBe('canceled')
+
+    const nextId = await run.submit('Next request')
+    await waitForText('New')
+    const streaming = run.snapshot()
+    expect(await run.cancel(oldId)).toBe(false)
+    releaseOld.resolve()
+    await until(() => attemptedLateOutput || undefined)
+    expect(run.snapshot()).toEqual(streaming)
+
+    releaseNext.resolve()
+    const completed = await run.waitForEnd(nextId)
+    expect(completed.status).toBe('completed')
+    expect(run.terminal).toEqual([canceled, completed])
+    const final = run.snapshot()
+    expect(final.runs).toEqual([canceled, completed])
+    expect(final.messages.map(({ text }) => text)).toEqual(['First request', 'Partial reply', 'Next request', 'New reply'])
+  } finally {
+    await run.close()
+  }
+})

@@ -12,7 +12,7 @@ import { SendGlyph, StopGlyph } from "./icons";
 import type { Messages } from "./messages";
 import { ModelPicker } from "./model-picker";
 
-export type ChatComposer = { text: string; draftModel?: ModelRef; sending?: boolean };
+export type ChatComposer = { text: string; draftModel?: ModelRef; sending?: boolean; busyRunId?: string };
 
 const questionScroll = { block: "start", container: "nearest" } as const;
 
@@ -44,10 +44,10 @@ export function Conversation({
 }) {
   const textLabel = useId();
   const sessionId = session?.id;
-  const { text, draftModel, sending = false } = composerState;
+  const { text, draftModel, sending = false, busyRunId } = composerState;
   const [snapshot, setSnapshot] = useState<ConversationSnapshot | null>(null);
   const [changingModel, setChangingModel] = useState(false);
-  const [notice, setNotice] = useState<{ kind: "error" | "status"; message: string } | null>(null);
+  const [error, setError] = useState<string | null>(null);
   const [offline, setOffline] = useState<"unavailable" | "legacy-runtime-active" | null>(null);
   const [reconnect, setReconnect] = useState(0);
   const timeline = useRef<HTMLDivElement>(null);
@@ -121,9 +121,12 @@ export function Conversation({
 
   const selected = draftModel ?? snapshot?.model ?? configuration?.recentModel ?? null;
   const runs = snapshot?.runs ?? [];
+  const runsById = new Map(runs.map((run) => [run.id, run]));
   const latest = runs.at(-1);
   const active = latest?.status === "running" ? latest : undefined;
-  const canSend = Boolean(selected && !sending && !active && !offline && !changingModel && (!sessionId || snapshot));
+  // The busy response can arrive before the observation includes the accepted Run.
+  const conflictRunId = busyRunId && snapshot && !offline && (runsById.has(busyRunId) ? active?.id : busyRunId);
+  const canSend = Boolean(selected && !sending && !active && !conflictRunId && !offline && !changingModel && (!sessionId || snapshot));
 
   async function choose(model: ModelRef) {
     if (!sessionId) {
@@ -133,9 +136,9 @@ export function Conversation({
     setChangingModel(true);
     try {
       await window.foina.setSessionModel(workspaceId, sessionId, model);
-      setNotice(null);
+      setError(null);
     } catch {
-      setNotice({ kind: "error", message: messages.modelFailures["model-unavailable"] });
+      setError(messages.modelFailures["model-unavailable"]);
     } finally {
       setChangingModel(false);
     }
@@ -143,7 +146,7 @@ export function Conversation({
 
   async function send(prompt: string, retry?: Run) {
     if (!selected || !canSend || !prompt.trim()) return;
-    setNotice(null);
+    setError(null);
     try {
       const result = await submitPrompt(prompt, selected, retry?.id);
       if (!result) return;
@@ -153,12 +156,11 @@ export function Conversation({
         setSnapshot((previous) => previous && !previous.runs.some((run) => run.id === result.run.id)
           ? { ...previous, runs: [...previous.runs, result.run] }
           : previous);
-      } else {
-        setNotice(result.status === "busy" ? { kind: "status", message: messages.runBusy(result.runId) }
-          : { kind: "error", message: messages.modelFailures[result.reason] });
+      } else if (result.status === "failed") {
+        setError(messages.modelFailures[result.reason]);
       }
     } catch {
-      setNotice({ kind: "error", message: messages.submitFailed });
+      setError(messages.submitFailed);
     }
   }
 
@@ -166,14 +168,13 @@ export function Conversation({
     if (!sessionId) return;
     try {
       await window.foina.cancelRun(workspaceId, sessionId, run.id);
-      setNotice((current) => current?.message === messages.stopFailed ? null : current);
+      setError((current) => current === messages.stopFailed ? null : current);
     } catch {
-      setNotice({ kind: "error", message: messages.stopFailed });
+      setError(messages.stopFailed);
     }
   }
 
   const messageList = snapshot?.messages ?? [];
-  const runsById = new Map(runs.map((run) => [run.id, run]));
   const lastAssistantMessage = new Map<string, string>();
   for (const message of messageList) {
     if (message.role === "assistant") lastAssistantMessage.set(message.runId, message.id);
@@ -192,8 +193,9 @@ export function Conversation({
     id: pending.id, runId: pending.runId,
     status: pending.kind === "question" ? messages.agent.waitingForAnswer : messages.agent.waitingForApproval,
   };
-  const composerStatus = notice?.kind === "status" ? notice.message
-    : waiting?.status ?? (active && !notice ? messages.runStatus.running : null);
+  const unsent = busyRunId && (conflictRunId ? messages.runBusy(conflictRunId)
+    : canSend && text.trim() ? messages.canResend : messages.notSent);
+  const composerStatus = waiting?.status ?? (active && !unsent && !error ? messages.runStatus.running : null);
   const reconnectButton = offline && (
     <Button className="action" onClick={() => setReconnect((current) => current + 1)}>{messages.retry}</Button>
   );
@@ -243,8 +245,11 @@ export function Conversation({
             {reconnectButton}
           </div>
         )}
-        <div className="composer-feedback" role="status">{composerStatus}</div>
-        {notice?.kind === "error" && <ChatErrorCard message={notice.message} />}
+        <div className="composer-feedback" role="status">
+          {unsent && <span>{unsent}</span>}
+          {composerStatus}
+        </div>
+        {error && <ChatErrorCard message={error} />}
         <form className="composer-form" onSubmit={(event) => { event.preventDefault(); void send(text); }}>
           <label className="sr-only" htmlFor={textLabel}>{messages.prompt}</label>
           <Textarea

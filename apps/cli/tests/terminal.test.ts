@@ -3,9 +3,10 @@ import { stripVTControlCharacters } from 'node:util'
 import type { Terminal } from '@earendil-works/pi-tui'
 import type { AgentActivity } from '../../../packages/runtime/src/agent'
 import type { RuntimeClient } from '../../../packages/runtime/src/client'
+import type { ConversationUpdate, SubmitResult } from '../../../packages/runtime/src/conversation'
 import { createSessionClient } from '../src/session'
 import { createTerminal } from '../src/terminal'
-import type { Screen, View } from '../src/view'
+import type { Screen, Submit, View } from '../src/view'
 
 const up = '\x1b[A'
 const down = '\x1b[B'
@@ -21,10 +22,10 @@ const leaveScreen = '\x1b[?1049l'
 const model = { connectionId: 'test', modelId: 'model' }
 const draft = { workspace: '/project', model, snapshot: null }
 const activity = { id: 'activity', runId: 'run', afterMessageId: 'assistant', status: 'pending' } as const
-const approval: AgentActivity = {
+const approval = {
   ...activity, kind: 'tool',
   tool: { action: 'run_command', command: 'echo foina', shell: 'sh', path: '/project', external: false },
-}
+} satisfies AgentActivity
 
 function running(pending?: AgentActivity, text = 'Working'): Screen {
   return {
@@ -47,7 +48,7 @@ afterEach(() => {
   views.clear()
 })
 
-function fixture(columns = 80, rows = 24) {
+function fixture(columns = 80, rows = 24, submit?: Submit) {
   let input: (key: string) => void
   let output = ''
   const screen = Array<string>(rows).fill('')
@@ -67,7 +68,7 @@ function fixture(columns = 80, rows = 24) {
     stop() { views.delete(view) }, async drainInput() {}, hideCursor() {}, showCursor() {}, moveBy() {}, clearLine() {},
     clearFromCursor() {}, clearScreen() {}, setTitle() {}, setProgress() {}, setProgramStatus() {},
   }
-  const view = createTerminal(async line => { calls.push(line); return true }, terminal)
+  const view = createTerminal(async line => { calls.push(line); return submit ? submit(line) : true }, terminal)
   views.add(view)
   return {
     calls, view, raw: () => output,
@@ -87,6 +88,46 @@ function fixture(columns = 80, rows = 24) {
       }
       return screen.join('\n')
     },
+  }
+}
+
+async function contestedSession() {
+  const { session, runs: [run], messages } = running().snapshot!
+  const submission = Promise.withResolvers<SubmitResult>()
+  let events!: ReadableStreamDefaultController<ConversationUpdate>
+  const stream = new ReadableStream<ConversationUpdate>({
+    start(controller) {
+      events = controller
+      events.enqueue({ type: 'snapshot', snapshot: { session, model, sequence: 0, runs: [], messages: [], activities: [] } })
+    },
+  })
+  let firstSubmission = true
+  const client: Partial<RuntimeClient> = {
+    async openSession() { return session },
+    observeConversation() { return stream },
+    async submitPrompt() {
+      if (!firstSubmission) return { status: 'accepted', session, run: { ...run, id: 'next' } }
+      firstSubmission = false
+      return submission.promise
+    },
+    async cancelRun(sessionId, runId) {
+      if (sessionId !== session.id || runId !== run.id) return false
+      events.enqueue({ type: 'activity', sequence: 3, activity: { ...approval, status: 'expired' } })
+      events.enqueue({ type: 'run', sequence: 4, run: { ...run, status: 'canceled' }, messages: [] })
+      return true
+    },
+  }
+  const terminal = fixture(80, 24, line => cli.submit(line))
+  const cli = createSessionClient(client as RuntimeClient, draft.workspace, terminal.view)
+  await cli.start(session.id)
+  terminal.type('My draft', enter)
+  return {
+    ...terminal,
+    busy() { submission.resolve({ status: 'busy', runId: run.id }) },
+    start() { events.enqueue({ type: 'run', sequence: 1, run, messages }) },
+    requestApproval() { events.enqueue({ type: 'activity', sequence: 2, activity: approval }) },
+    complete() { events.enqueue({ type: 'run', sequence: 2, run: { ...run, status: 'completed' }, messages: [] }) },
+    nextRun() { events.enqueue({ type: 'run', sequence: 3, run: { ...run, id: 'next' }, messages: [] }) },
   }
 }
 
@@ -141,6 +182,85 @@ test('retains the draft while streaming, then sends it after the Run completes',
   terminal.render(complete)
   terminal.type(enter)
   expect(terminal.calls).toEqual(['ab'])
+})
+
+test('a busy reply before the Run event keeps the draft and offers a manual retry once idle', async () => {
+  const terminal = await contestedSession()
+  terminal.busy()
+  const busy = await terminal.frame('›My draft')
+  expect(busy).toContain('Message not sent.')
+  expect(busy).toContain('Run run')
+  expect(busy).not.toContain('Enter send')
+  expect(busy).not.toContain('You can send it now.')
+  terminal.type(enter)
+  expect(terminal.calls).toEqual(['My draft'])
+  terminal.start()
+  expect(await terminal.frame('Run run running')).toContain('Working')
+  terminal.complete()
+  const idle = await terminal.frame('Run run completed')
+  expect(idle).toContain('Message not sent. You can send it now.')
+  expect(idle).toContain('›My draft')
+  expect(terminal.calls).toEqual(['My draft'])
+  terminal.type(enter)
+  expect(terminal.calls).toEqual(['My draft', 'My draft'])
+  terminal.nextRun()
+  expect(await terminal.frame('Run next running')).not.toContain('Message not sent.')
+})
+
+test('an Approval arriving before the busy reply leaves the restored draft editable', async () => {
+  const terminal = await contestedSession()
+  terminal.start()
+  terminal.requestApproval()
+  await terminal.frame('Approval activity')
+  terminal.busy()
+  const pending = await terminal.frame('Message not sent.')
+  expect(pending).toContain('›My draft')
+  expect(pending).toContain('Tab respond')
+  terminal.type('!', '\t')
+  await terminal.frame('Approve once')
+  terminal.type(escape)
+  expect(await terminal.frame('›My draft!')).toContain('Message not sent.')
+  terminal.type(escape)
+  const canceled = await terminal.frame('Run run canceled')
+  expect(canceled).toContain('Message not sent. You can send it now.')
+  expect(canceled).toContain('›My draft!')
+  expect(terminal.calls).toEqual(['My draft', '/cancel run'])
+})
+
+test('an accepted draft still focuses an Approval that arrived before acknowledgement', async () => {
+  const submitted = Promise.withResolvers<boolean>()
+  const terminal = fixture(80, 24, () => submitted.promise)
+  terminal.render(draft)
+  terminal.type('Start', enter)
+  terminal.render(running(approval))
+  submitted.resolve(true)
+  expect(await terminal.frame('Approve once')).toContain('Approval activity')
+})
+
+test('a late busy reply preserves newer input and only offers retry in the same idle Session', async () => {
+  const terminal = await contestedSession()
+  terminal.type('New text')
+  terminal.start()
+  terminal.complete()
+  await terminal.frame('Run run completed')
+  terminal.busy()
+  const idle = await terminal.frame('Message not sent.')
+  expect(idle).toContain('You can send it now.')
+  expect(idle).toContain('›New text')
+  terminal.type('!')
+  expect(await terminal.frame('›New text!')).toContain('Message not sent.')
+  terminal.type(interrupt)
+  expect(await terminal.frame()).not.toContain('You can send it now.')
+  terminal.nextRun()
+  const active = await terminal.frame('Run next running')
+  expect(active).toContain('Message not sent.')
+  expect(active).not.toContain('You can send it now.')
+  expect(active).not.toContain('Active Run run.')
+  expect(terminal.calls).toEqual(['My draft'])
+  const other = running()
+  other.snapshot!.session.id = 'other'
+  terminal.render(other)
+  expect(await terminal.frame('Session other')).not.toContain('Message not sent.')
 })
 
 test('completes slash commands and chooses a model without sending a prompt', async () => {

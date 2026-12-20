@@ -13,6 +13,7 @@ export interface Screen {
 
 export interface View {
   render(state: Screen, event?: ConversationUpdate): void
+  busy(runId: string): void
   notice(text: string): void
   close(error?: string): void
 }

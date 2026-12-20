@@ -2,6 +2,9 @@ export const terminalMessages = {
   brand: 'Foina',
   session: 'Session',
   draft: 'New conversation',
+  busy: (id: string) => `Message not sent. Active Run ${id}.`,
+  notSent: 'Message not sent.',
+  canResend: 'Message not sent. You can send it now.',
   chooseModel: 'Choose a model with /model',
   commands: {
     '/help': 'Show commands',
