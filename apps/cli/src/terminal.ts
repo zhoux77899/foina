@@ -119,7 +119,8 @@ export function createTerminal(submit: Submit, terminal: Terminal = new ProcessT
   let menuCursor = 0
   let approvalCursor = -1
   let notice = ''
-  let sending = false
+  let unsentRunId: string | undefined
+  let sending: 'prompt' | 'command' | undefined
   let transcript: ReturnType<typeof history> | undefined
   let previousWidth = 0
   let wrapped = new WeakMap<object, string[]>()
@@ -129,15 +130,29 @@ export function createTerminal(submit: Submit, terminal: Terminal = new ProcessT
     return latest?.status === 'running' ? latest : undefined
   }
 
-  async function send(line: string, restore = false) {
+  function waitingForRun() {
+    // The busy response can arrive before the Run event or after its final status.
+    return !!unsentRunId && !screen.snapshot?.runs.findLast(run => run.id === unsentRunId)
+  }
+
+  function isCommand(text: string) {
+    return text.startsWith('/') && !text.startsWith('//')
+  }
+
+  async function send(line: string) {
     if (!line || (sending && line !== '/exit')) return
     conversation.scrollToEnd()
     notice = ''
-    sending = true
+    sending = isCommand(line) ? 'command' : 'prompt'
+    if (sending === 'prompt') unsentRunId = undefined
     try {
-      if (!await submit(line) && restore && !prompt.getText()) prompt.setText(line)
+      const accepted = await submit(line)
+      if (sending === 'prompt' && !prompt.getText()) {
+        if (!accepted) prompt.setText(line)
+        else if (pending) responding = true
+      }
     } finally {
-      sending = false
+      sending = undefined
       tui.requestRender()
     }
   }
@@ -145,7 +160,7 @@ export function createTerminal(submit: Submit, terminal: Terminal = new ProcessT
   prompt.onSubmit = text => {
     if (!text) return
     prompt.addToHistory(text)
-    void send(text, !text.startsWith('/') || text.startsWith('//'))
+    void send(text)
   }
 
   function choices(): Choice[] {
@@ -203,14 +218,16 @@ export function createTerminal(submit: Submit, terminal: Terminal = new ProcessT
       responding = true
       approvalCursor = -1
     } else if (input) {
-      if (input === prompt) prompt.disableSubmit = sending || (!!run && !prompt.getText().trimStart().startsWith('/'))
+      if (input === prompt) {
+        prompt.disableSubmit = !!sending || ((!!run || waitingForRun()) && !isCommand(prompt.getText().trimStart()))
+      }
       input.handleInput(data)
     }
   }
 
   function shortcutsFor(width: number) {
     const hint = screen.menu ? messages.select : responding ? form?.hint ?? messages.select
-      : pending ? messages.pending : active() ? messages.running : messages.ready
+      : pending ? messages.pending : active() ? messages.running : waitingForRun() ? [] : messages.ready
     const model = screen.model ? singleLine(screen.model.modelId) : messages.chooseModel
     return footer([...hint, model], width)
   }
@@ -235,6 +252,13 @@ export function createTerminal(submit: Submit, terminal: Terminal = new ProcessT
     }
     transcript ??= history(screen, width, wrapped)
     const lines = [...transcript.lines, '']
+    if (unsentRunId) {
+      const id = waitingForRun() ? unsentRunId : active()?.id
+      const text = prompt.getText().trim()
+      const reminder = id ? messages.busy(singleLine(id))
+        : text && !isCommand(text) ? messages.canResend : messages.notSent
+      lines.push(...wrapTextWithAnsi(warning(reminder), width))
+    }
     if (notice) {
       for (const row of wrapTextWithAnsi(warning(notice), width)) lines.push(row)
     }
@@ -303,6 +327,7 @@ export function createTerminal(submit: Submit, terminal: Terminal = new ProcessT
     render(state) {
       if (screen?.snapshot !== state.snapshot || screen?.workspace !== state.workspace) transcript = undefined
       if (screen?.snapshot?.session.id !== state.snapshot?.session.id) {
+        unsentRunId = undefined
         tui.resetTextSelection()
         conversation.scrollToEnd()
       }
@@ -317,13 +342,19 @@ export function createTerminal(submit: Submit, terminal: Terminal = new ProcessT
       if (pending?.id !== activity?.id) {
         conversation.scrollToEnd()
         pending = activity
-        responding = !!pending && !prompt.getText()
+        // The editor clears on submit. A busy response may still restore that draft.
+        responding = !!pending && sending !== 'prompt' && !prompt.getText()
         approvalCursor = -1
         form = activity?.kind === 'question' ? new QuestionForm(
           activity.questions, new Editor(tui, theme, { paddingX: 1 }),
           answers => void send('/answer ' + activity.id + ' ' + JSON.stringify(answers)),
         ) : undefined
       }
+      tui.requestRender()
+    },
+    busy(runId) {
+      unsentRunId = runId
+      conversation.scrollToEnd()
       tui.requestRender()
     },
     notice(text) {

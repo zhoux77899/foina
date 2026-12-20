@@ -16,14 +16,19 @@ const desktopDirectory = fileURLToPath(new URL("../", import.meta.url));
 const mainEntry = fileURLToPath(new URL("../out/main/index.js", import.meta.url));
 const cliEntry = fileURLToPath(new URL("../../cli/out/foina.mjs", import.meta.url));
 
-function dropSubmitAcknowledgments(ipcMain, remaining) {
+function interceptSubmissions(ipcMain, remaining, pauseSubmissions) {
   const handle = ipcMain.handle;
   globalThis.foinaLostSubmitAcknowledgments = [];
+  function pause(stage) {
+    return new Promise((resume) => { globalThis.foinaSubmission = { stage, resume }; });
+  }
   ipcMain.handle = (channel, listener) => {
     if (channel !== "desktop:submit-prompt") return handle.call(ipcMain, channel, listener);
     ipcMain.handle = handle;
     return handle.call(ipcMain, channel, async (event, input) => {
+      if (pauseSubmissions) await pause("request");
       const result = await listener(event, input);
+      if (pauseSubmissions) await pause("response");
       if (result.status === "accepted" && remaining > 0) {
         remaining -= 1;
         globalThis.foinaLostSubmitAcknowledgments.push(input.requestId);
@@ -34,7 +39,7 @@ function dropSubmitAcknowledgments(ipcMain, remaining) {
   };
 }
 
-async function createFixture(t, { lostSubmitAcknowledgments = 0 } = {}) {
+async function createFixture(t, { lostSubmitAcknowledgments = 0, pauseSubmissions = false } = {}) {
   await access(mainEntry);
   const directory = await mkdtemp(join(tmpdir(), "foina-desktop-"));
   const runtime = createRuntimeFixture(join(directory, "runtime"));
@@ -80,8 +85,8 @@ async function createFixture(t, { lostSubmitAcknowledgments = 0 } = {}) {
     [
       'const { app, ipcMain } = require("electron");',
       `app.setPath("userData", ${JSON.stringify(userData)});`,
-      ...(lostSubmitAcknowledgments > 0
-        ? [`(${dropSubmitAcknowledgments.toString()})(ipcMain, ${lostSubmitAcknowledgments});`] : []),
+      ...(lostSubmitAcknowledgments > 0 || pauseSubmissions
+        ? [`(${interceptSubmissions.toString()})(ipcMain, ${lostSubmitAcknowledgments}, ${pauseSubmissions});`] : []),
       `require(${JSON.stringify(mainEntry)});`,
     ].join("\n"),
   );
@@ -235,6 +240,10 @@ async function createConversationProvider(t, externalReadme = "README.md") {
       const reply = startReply(response);
       if (isCompletionReview(messages)) {
         const review = JSON.parse(messages.at(-1).content);
+        if (review.request === "Race cancellation") {
+          pending.set("review", reply);
+          return;
+        }
         reply.delta(JSON.stringify({ decision: review.request === "Check the blocked case" ? "blocked" : "finish" }));
         reply.finish();
       } else if (prompt.startsWith("Write a short title")) {
@@ -252,6 +261,9 @@ async function createConversationProvider(t, externalReadme = "README.md") {
           reply.delta(contextMatches ? "The word was cedar." : "Context missing");
           reply.finish();
         }
+      } else if (prompt === "Race cancellation") {
+        reply.delta("Ready for review.");
+        reply.finish();
       } else if (prompt === "Stop this reply") {
         reply.delta("Retained partial reply");
         pending.set("cancel", reply);
@@ -312,13 +324,18 @@ async function createConversationProvider(t, externalReadme = "README.md") {
     });
   });
 
+  async function waitForReply(key) {
+    await expect.poll(() => pending.has(key)).toBe(true);
+    return pending.get(key);
+  }
+
   return {
     baseUrl: `http://127.0.0.1:${server.address().port}/v1`,
     credential,
     requests,
+    waitForReply,
     async release(key, text) {
-      await expect.poll(() => pending.has(key)).toBe(true);
-      const reply = pending.get(key);
+      const reply = await waitForReply(key);
       pending.delete(key);
       reply.delta(text);
       reply.finish();
@@ -326,7 +343,7 @@ async function createConversationProvider(t, externalReadme = "README.md") {
   };
 }
 
-async function createExchange(t) {
+async function createExchange(t, options) {
   // Release the CLI working directory before the desktop fixture removes the project.
   const clients = new Set();
   t.after(() => Promise.all([...clients].map((child) => {
@@ -334,7 +351,7 @@ async function createExchange(t) {
     child.kill();
     return closed;
   })));
-  const fixture = await createFixture(t);
+  const fixture = await createFixture(t, options);
   await writeFile(fixture.preferencesFile, JSON.stringify({ version: 1, languagePreference: "en", recentWorkspaces: [] }));
   const readme = join(fixture.second, "README.md");
   await writeFile(readme, "immutable-read-marker");
@@ -346,6 +363,8 @@ async function createExchange(t) {
       models: [{ id: "deterministic-model", label: "Deterministic" }],
     } });
     assert.equal(result.status, "configuration");
+    const connection = result.configuration.connections.find(({ label }) => label === "Local fixture");
+    return { connectionId: connection.id, modelId: "deterministic-model" };
   }
 
   function cli(...args) {
@@ -366,6 +385,7 @@ async function createExchange(t) {
     });
     return {
       send(text) { child.stdin.write(`${text}\n`); },
+      end() { child.stdin.end(); },
       async see(text) {
         await expect.poll(() => exitCode === undefined ? output : output + errors, { timeout: 10_000 }).toContain(text);
       },
@@ -378,6 +398,219 @@ async function createExchange(t) {
   }
   return { ...fixture, cli, configureModel, provider };
 }
+
+async function openSharedSession(t, options) {
+  const fixture = await createExchange(t, options);
+  const { client } = fixture.runtime;
+  await client.connect();
+  const model = await fixture.configureModel();
+  const session = await client.createSession(fixture.first, "Shared conversation");
+  await client.setSessionModel(session.id, model);
+  const { app, window } = await fixture.launch();
+  await respondToPicker(app, window.getByTestId("sidebar-open"), fixture.first);
+  await sessionButton(window, session.title).click();
+  const terminal = fixture.cli("join", session.id);
+  await terminal.see(`Session ${session.id}`);
+  const stage = () => app.evaluate(() => globalThis.foinaSubmission?.stage);
+  const resume = () => app.evaluate(() => globalThis.foinaSubmission.resume());
+  return { fixture, session, window, terminal, stage, resume };
+}
+
+async function expectDesktopRun(window, id, status) {
+  await window.getByRole("button", { name: "Session details", exact: true }).click();
+  const row = window.getByTestId("run-details").filter({ hasText: id });
+  await expect(row.getByRole("status")).toHaveText(status);
+  await window.keyboard.press("Escape");
+}
+
+test("competing desktop and CLI submissions keep the rejected draft out of the Run", { timeout: 60_000 }, async (t) => {
+  const { fixture, session, window, terminal, stage, resume } = await openSharedSession(t, { pauseSubmissions: true });
+  const { observer } = fixture.runtime;
+  const prompt = window.getByTestId("chat-prompt");
+  const send = window.getByRole("button", { name: "Send", exact: true });
+  const timeline = window.getByTestId("conversation-messages").locator(".message-text");
+  const unsent = window.getByText("Message not sent. You can send it now.", { exact: true });
+  const desktopDraft = "Check the desktop draft";
+  const cliDraft = "Check the CLI draft";
+
+  // Pause only the Electron IPC request or response. Both clients still submit through the real Runtime.
+  await prompt.fill(desktopDraft);
+  await send.click();
+  await expect.poll(stage).toBe("request");
+  terminal.send("Remember the word cedar");
+  await terminal.see("Foina: I remember");
+  await resume();
+  await expect.poll(stage).toBe("response");
+  await resume();
+  const [first] = (await observer.readConversation(session.id)).runs;
+  await expect(window.getByText(`Message not sent. Active Run ${first.id}.`, { exact: true })).toBeVisible();
+  await expect(prompt).toHaveValue(desktopDraft);
+  await expect(timeline).toHaveText(["Remember the word cedar", "I remember"]);
+  await fixture.provider.release("opening", " cedar.");
+  await terminal.see(`Run ${first.id} completed`);
+  await expect(unsent).toBeVisible();
+  await expect(prompt).toHaveValue(desktopDraft);
+  await expect(send).toBeEnabled();
+  await expectDesktopRun(window, first.id, "Completed");
+
+  // Reverse the order while the desktop is still waiting for its acknowledgment.
+  await prompt.fill("Stop this reply");
+  await send.click();
+  await expect.poll(stage).toBe("request");
+  await resume();
+  await expect.poll(stage).toBe("response");
+  terminal.send(cliDraft);
+  const second = (await observer.readConversation(session.id)).runs.at(-1);
+  await terminal.see(`Session busy. Follow active Run ${second.id}`);
+  await resume();
+  await expect(unsent).toHaveCount(0);
+  await expect(prompt).toHaveValue("");
+  await terminal.see("Retained partial reply");
+  const reply = await fixture.provider.waitForReply("cancel");
+  reply.delta(" from the desktop");
+  await terminal.see(" from the desktop");
+
+  const pipe = fixture.cli("join", session.id);
+  pipe.send(cliDraft);
+  pipe.end();
+  assert.ok((await pipe.finished(1)).includes(`Session busy. Follow active Run ${second.id}`));
+  terminal.send("/cancel");
+  await terminal.see(`Run ${second.id} canceled`);
+  await expectDesktopRun(window, second.id, "Run canceled");
+  await fixture.provider.release("cancel", "late text");
+  const expected = ["Remember the word cedar", "I remember cedar.", "Stop this reply", "Retained partial reply from the desktop"];
+  await expect(timeline).toHaveText(expected);
+  const saved = await observer.readConversation(session.id);
+  assert.deepEqual(saved.messages.map(({ text }) => text), expected);
+  assert.deepEqual(saved.runs.map(({ id }) => id), [first.id, second.id]);
+  for (const rejected of [desktopDraft, cliDraft]) {
+    assert.ok(!JSON.stringify(fixture.provider.requests).includes(rejected));
+  }
+  terminal.send("/exit");
+  assert.ok(!(await terminal.finished()).includes(cliDraft));
+});
+
+test("a late busy response keeps the desktop draft through the next CLI Run", { timeout: 60_000 }, async (t) => {
+  const { fixture, session, window, terminal, stage, resume } = await openSharedSession(t, { pauseSubmissions: true });
+  const prompt = window.getByTestId("chat-prompt");
+  await prompt.fill("Unsent message");
+  await window.getByRole("button", { name: "Send", exact: true }).click();
+  await expect.poll(stage).toBe("request");
+  terminal.send("Remember the word cedar");
+  await terminal.see("Foina: I remember");
+  await resume();
+  await expect.poll(stage).toBe("response");
+  await fixture.provider.release("opening", " cedar.");
+  const [first] = (await fixture.runtime.observer.readConversation(session.id)).runs;
+  await terminal.see(`Run ${first.id} completed`);
+  await expectDesktopRun(window, first.id, "Completed");
+  await resume();
+  const reminder = window.getByText("Message not sent. You can send it now.", { exact: true });
+  await expect(reminder).toBeVisible();
+  await expect(prompt).toHaveValue("Unsent message");
+
+  await prompt.fill("Edited draft");
+  terminal.send("Ask for preferences");
+  await expect(window.getByTestId("chat-question-activity")).toHaveAttribute("data-status", "pending");
+  const next = (await fixture.runtime.observer.readConversation(session.id)).runs.at(-1);
+  const feedback = window.locator(".composer-feedback");
+  await expect(feedback).toContainText(`Message not sent. Active Run ${next.id}.`);
+  await expect(feedback).toContainText("Waiting for your answers…");
+  await window.getByRole("button", { name: "Stop", exact: true }).click();
+  await terminal.see(`Run ${next.id} canceled`);
+  await expectDesktopRun(window, next.id, "Run canceled");
+  await expect(reminder).toBeVisible();
+  await expect(prompt).toHaveValue("Edited draft");
+  terminal.send("/exit");
+  await terminal.finished();
+});
+
+for (const sender of ["desktop", "CLI"]) {
+  test(`the ${sender} can rejoin its own Run between reply fragments`, { timeout: 60_000 }, async (t) => {
+    const shared = await openSharedSession(t);
+    const { fixture, session } = shared;
+    let { window, terminal } = shared;
+    const request = "Remember the word cedar";
+    const timeline = () => window.getByTestId("conversation-messages").locator(".message-text");
+    const first = "I remember";
+    const middle = first + " the word";
+    const complete = middle + " cedar.";
+
+    if (sender === "desktop") {
+      await window.getByTestId("chat-prompt").fill(request);
+      await window.getByRole("button", { name: "Send", exact: true }).click();
+    } else {
+      terminal.send(request);
+    }
+    await expect(timeline()).toHaveText([request, first]);
+    await terminal.see(`Foina: ${first}`);
+    const [run] = (await fixture.runtime.observer.readConversation(session.id)).runs;
+    if (sender === "desktop") {
+      await fixture.close();
+    } else {
+      terminal.send("/exit");
+      await terminal.finished();
+    }
+
+    const reply = await fixture.provider.waitForReply("opening");
+    reply.delta(" the word");
+    if (sender === "desktop") {
+      await terminal.see(`Foina: ${middle}`);
+      window = (await fixture.launch()).window;
+      await projectButton(window, fixture.first).click();
+      await sessionButton(window, session.title).click();
+    } else {
+      await expect(timeline()).toHaveText([request, middle]);
+      terminal = fixture.cli("join", session.id);
+    }
+    await expect(timeline()).toHaveText([request, middle]);
+    await terminal.see(`Run ${run.id} running`);
+    await terminal.see(`Foina: ${middle}`);
+    await fixture.provider.release("opening", " cedar.");
+    await terminal.see(`Run ${run.id} completed`);
+    await expect(timeline()).toHaveText([request, complete]);
+    await expectDesktopRun(window, run.id, "Completed");
+    terminal.send("/exit");
+    const output = await terminal.finished();
+    assert.deepEqual(output.match(/^(?:User|Foina): .*$/gm), [`User: ${request}`, `Foina: ${complete}`]);
+  });
+}
+
+test("desktop and CLI agree when cancellation races the completion review", { timeout: 60_000 }, async (t) => {
+  const { fixture, session, window, terminal } = await openSharedSession(t);
+  const { observer } = fixture.runtime;
+  const read = () => observer.readConversation(session.id);
+  await window.getByTestId("chat-prompt").fill("Race cancellation");
+  await window.getByRole("button", { name: "Send", exact: true }).click();
+  await terminal.see("Foina: Ready for review.");
+  const [run] = (await read()).runs;
+  const review = await fixture.provider.waitForReply("review");
+  // Send directly so the CLI cannot discard the cancellation if it sees completion first.
+  const cancellation = observer.cancelRun(session.id, run.id);
+  review.delta(JSON.stringify({ decision: "finish" }));
+  review.finish();
+
+  const canceled = await cancellation;
+  const [outcome] = (await read()).runs;
+  assert.deepEqual(outcome, { ...run, status: canceled ? "canceled" : "completed" });
+  await terminal.see(`Run ${run.id} ${outcome.status}`);
+  const status = outcome.status === "completed" ? "Completed" : "Run canceled";
+  await expectDesktopRun(window, run.id, status);
+
+  terminal.send("Remember the word cedar");
+  await terminal.see("Foina: I remember");
+  const next = (await read()).runs[1];
+  assert.equal(await observer.cancelRun(session.id, run.id), false);
+  await fixture.provider.release("opening", " cedar.");
+  await terminal.see(`Run ${next.id} completed`);
+  await expectDesktopRun(window, next.id, "Completed");
+  await expectDesktopRun(window, run.id, status);
+  assert.deepEqual((await read()).runs, [outcome, { ...next, status: "completed" }]);
+  terminal.send("/exit");
+  const output = await terminal.finished();
+  const outcomes = output.split("\n").filter(line => line.startsWith(`Run ${run.id} `) && !line.endsWith(" running"));
+  assert.deepEqual(outcomes, [`Run ${run.id} ${outcome.status}`]);
+});
 
 test("a CLI joins a streaming desktop Session and streams its follow-up back to the same window", { timeout: 60_000 }, async (t) => {
   const fixture = await createExchange(t);

@@ -19,6 +19,8 @@ export interface ConversationMessages {
   copyFailed: string;
   runNumber: (number: number) => string;
   runBusy: (id: string) => string;
+  notSent: string;
+  canResend: string;
   runStatus: Record<RunStatus, string>;
   runEndReason: Record<RunEndReason, string>;
   modelFailures: Record<ModelFailure, string>;
@@ -92,7 +94,9 @@ export const conversationCatalog: Record<AppLanguage, ConversationMessages> = {
     sessionDetails: "Session details", sessionId: "Session ID", requestId: "Request ID", copySessionId: "Copy session ID",
     sessionIdCopied: "Copied", copyFailed: "Could not copy the session ID.",
     runNumber: (number) => `Run ${number}`,
-    runBusy: (id) => `Message not sent. Run ${id} was already in progress.`,
+    runBusy: (id) => `Message not sent. Active Run ${id}.`,
+    notSent: "Message not sent.",
+    canResend: "Message not sent. You can send it now.",
     runStatus: {
       running: "Generating a reply…", completed: "Completed",
       failed: "Run failed", canceled: "Run canceled", interrupted: "Run interrupted",
@@ -150,7 +154,9 @@ export const conversationCatalog: Record<AppLanguage, ConversationMessages> = {
     sessionDetails: "会话详情", sessionId: "会话 ID", requestId: "请求 ID", copySessionId: "复制会话 ID",
     sessionIdCopied: "已复制", copyFailed: "无法复制会话 ID。",
     runNumber: (number) => `第 ${number} 次运行`,
-    runBusy: (id) => `消息未发送。当时已有任务在运行（${id}）。`,
+    runBusy: (id) => `消息未发送。当前运行中的任务为 ${id}。`,
+    notSent: "消息未发送。",
+    canResend: "消息未发送。现在可以重新发送。",
     runStatus: {
       running: "正在生成回复…", completed: "已完成",
       failed: "运行失败", canceled: "运行已取消", interrupted: "运行已中断",

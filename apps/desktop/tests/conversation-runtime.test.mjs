@@ -148,10 +148,13 @@ test('competing clients share one active Run and one outcome when cancellation r
   assert.notEqual(winner, -1);
   const accepted = results[winner];
   const id = accepted.run.id;
+  const rejected = prompts[1 - winner];
   assert.deepEqual(results[1 - winner], { status: 'busy', runId: id });
   await nextMatching(stream, (event) => event.type === 'text' && event.text === 'Partial reply');
-  assert.deepEqual(provider.requests.map((messages) => originalRequest(messages.at(-1).content)), [prompts[winner]]);
-  assert.deepEqual((await client.readConversation(sessionId)).messages.map(({ text }) => text), [prompts[winner], 'Partial reply']);
+  const active = await client.readConversation(sessionId);
+  assert.deepEqual(active.runs, [accepted.run]);
+  assert.deepEqual(active.messages.map(({ text }) => text), [prompts[winner], 'Partial reply']);
+  assert.ok(provider.requests.some((messages) => originalRequest(messages.at(-1).content) === prompts[winner]));
 
   const cancellation = observer.cancelRun(sessionId, id);
   provider.complete(prompts[winner]);
@@ -171,7 +174,10 @@ test('competing clients share one active Run and one outcome when cancellation r
   const ended = await nextMatching(stream, (event) => event.type === 'run');
   assert.deepEqual(ended.run, { ...next.run, status: 'completed' });
   await stream.return();
-  assert.deepEqual((await client.readConversation(sessionId)).runs, [first.run, ended.run]);
+  const final = await client.readConversation(sessionId);
+  assert.deepEqual(final.runs, [first.run, ended.run]);
+  assert.deepEqual(final.messages.filter(({ role }) => role === 'user').map(({ text }) => text), [prompts[winner], 'Slow first reply']);
+  assert.ok(!JSON.stringify(provider.requests).includes(rejected), 'The rejected prompt reached the provider');
 });
 
 test('deduplicates drafts, preserves partial output, and recovers an interrupted Run', { timeout: 45_000 }, async (t) => {

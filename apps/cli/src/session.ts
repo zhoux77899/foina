@@ -215,8 +215,8 @@ export function createSessionClient(client: RuntimeClient, workspace: string, vi
       const result = await client.submitPrompt({ ...target, requestId: unconfirmed.id, text })
       unconfirmed = undefined
       if (result.status !== 'accepted') {
-        view.notice(result.status === 'busy' ? messages.busy(result.runId)
-          : result.reason === 'model-required' ? messages.chooseModel : result.reason)
+        if (result.status === 'busy') view.busy(result.runId)
+        else view.notice(result.reason === 'model-required' ? messages.chooseModel : result.reason)
         return false
       }
       if (!screen.snapshot && !closed) {

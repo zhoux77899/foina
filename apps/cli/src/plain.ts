@@ -35,6 +35,7 @@ export function createPlainView(write: (text: string) => void): View {
   }
 
   return {
+    busy: id => line(safe(messages.busy(id))),
     notice: text => line(safe(text)),
     close(error) {
       if (error) line(safe(error))
