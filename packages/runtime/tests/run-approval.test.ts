@@ -4,7 +4,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import * as fileAccess from '../src/agent-file-access'
 import * as fileTools from '../src/agent-file-tools'
-import type { AgentModelMessage } from '../src/agent-model'
+import type { ApprovalDecision } from '../src/agent'
+import type { AgentModelMessage, AgentTurnResult } from '../src/agent-model'
 import { openConversationStore } from '../src/conversation-store'
 import type { ConversationSnapshot, ModelRef, ModelService, Run } from '../src/conversation'
 import { createRunService } from '../src/run-service'
@@ -38,6 +39,9 @@ test.each(externalTools)('external %s accesses contents only after approval of t
     .filter((path) => fileAccess.containsPath(outside, path))
   const externalListings = () => listings.mock.calls.filter(([target]) => target.path === outside).length
   const received: AgentModelMessage[] = []
+  const request = (id: string): AgentTurnResult => ({
+    role: 'assistant', text: '', stopReason: 'tool-use', calls: [{ id, name, arguments: args }],
+  })
   const model: ModelRef = { connectionId: 'test-provider', modelId: 'test-model' }
   const models: ModelService = {
     configuration: () => ({ connections: [], recentModel: model }),
@@ -50,11 +54,12 @@ test.each(externalTools)('external %s accesses contents only after approval of t
           const last = messages.at(-1)
           if (last?.role === 'tool') {
             received.push(last)
+            if (last.callId === 'external' && !last.isError) return request('repeat')
             emit({ type: 'thinking', delta: 'Checking the approved result.' })
             emit({ type: 'text', delta: 'Received the result.' })
             return { role: 'assistant', calls: [], text: 'Received the result.', stopReason: 'stop' }
           }
-          return { role: 'assistant', text: '', stopReason: 'tool-use', calls: [{ id: 'external', name, arguments: args }] }
+          return request('external')
         },
       }
     },
@@ -92,7 +97,15 @@ test.each(externalTools)('external %s accesses contents only after approval of t
     const declined = await runs.submit({ workspacePath: workspace, requestId: 'denied', text: 'Use the external tool', model })
     if (declined.status !== 'accepted') throw new Error('Run not accepted')
     const sessionId = declined.session.id
-    const deniedCall = await until(sessionId, (snapshot) => snapshot.activities.find(({ status }) => status === 'pending'))
+    const pendingCall = () => until(sessionId, (snapshot) => snapshot.activities.find(({ status }) => status === 'pending'))
+    function decideOnce(id: string, first: ApprovalDecision) {
+      const other = first === 'approve' ? 'deny' : 'approve'
+      expect(runs.answerApproval(sessionId, id, first)).toEqual({ status: 'accepted' })
+      expect(runs.answerApproval(sessionId, id, other)).toEqual({ status: 'stale' })
+      expect(runs.answerApproval(sessionId, id, first)).toEqual({ status: 'stale' })
+    }
+
+    const deniedCall = await pendingCall()
     expect(deniedCall).toMatchObject({ kind: 'tool', approval: 'user', tool: { action: name, path: args.path, external: true } })
     expect(JSON.stringify(deniedCall)).not.toContain(original)
     expect(runs.answerApproval('another-session', deniedCall.id, 'approve')).toEqual({ status: 'stale' })
@@ -100,26 +113,41 @@ test.each(externalTools)('external %s accesses contents only after approval of t
     expect(() => runs.answerApproval(sessionId, deniedCall.id, 'invalid')).toThrow('invalid-request')
     expect(store.snapshot(sessionId).activities).toContainEqual(deniedCall)
     await expectUntouched(sessionId, deniedCall.id)
-    expect(runs.answerApproval(sessionId, deniedCall.id, 'deny')).toEqual({ status: 'accepted' })
+    decideOnce(deniedCall.id, 'deny')
     await until(sessionId, (snapshot) => snapshot.runs.find(({ id, status }) => id === declined.run.id && status === 'completed'))
     await expectUntouched(sessionId, deniedCall.id)
     expect(received[0]).toMatchObject({ role: 'tool', name, isError: true, text: 'The user denied this tool call.' })
 
     const allowed = await runs.submit({ sessionId, requestId: 'allowed', text: 'Try again', model })
     if (allowed.status !== 'accepted') throw new Error('Run not accepted')
-    const allowedCall = await until(sessionId, (snapshot) => snapshot.activities.find(({ status }) => status === 'pending'))
+    const allowedCall = await pendingCall()
+    if (allowedCall.kind !== 'tool') throw new Error('Expected a tool approval')
     expect(runs.answerApproval(sessionId, deniedCall.id, 'approve')).toEqual({ status: 'stale' })
     await expectUntouched(sessionId, allowedCall.id)
-    expect(runs.answerApproval(sessionId, allowedCall.id, 'approve')).toEqual({ status: 'accepted' })
+    decideOnce(allowedCall.id, 'approve')
+
+    const repeated = await pendingCall()
+    expect(repeated).toMatchObject({ kind: 'tool', runId: allowed.run.id, approval: 'user', tool: allowedCall.tool })
+    expect(repeated.id).not.toBe(allowedCall.id)
     expect(runs.answerApproval(sessionId, allowedCall.id, 'approve')).toEqual({ status: 'stale' })
+    expect(received[1]).toMatchObject({ role: 'tool', name, activityId: allowedCall.id, isError: false, text: result })
+
+    function expectOnlyApprovedCallExecuted() {
+      if (name === 'read_file') expect(runs.output(sessionId, allowedCall.id)?.text).toBe(original)
+      expect(runs.output(sessionId, repeated.id)).toBeNull()
+      expect(externalReads()).toEqual(name === 'glob_files' ? [rules] : name === 'search_files' ? [rules, file] : [file])
+      expect(externalListings()).toBe(name === 'glob_files' || name === 'search_files' ? 1 : 0)
+      expect(edits).toHaveBeenCalledTimes(name === 'edit_file' ? 1 : 0)
+    }
+
+    expectOnlyApprovedCallExecuted()
+    decideOnce(repeated.id, 'deny')
     await until(sessionId, (snapshot) => snapshot.runs.find(({ id, status }) => id === allowed.run.id && status === 'completed'))
-    const expectedReads = name === 'glob_files' ? [rules] : name === 'search_files' ? [rules, file] : [file]
-    const expectedListings = name === 'glob_files' || name === 'search_files' ? 1 : 0
-    expect(externalReads()).toEqual(expectedReads)
-    expect(externalListings()).toBe(expectedListings)
-    expect(edits).toHaveBeenCalledTimes(name === 'edit_file' ? 1 : 0)
+    expectOnlyApprovedCallExecuted()
+    expect(received[2]).toMatchObject({
+      role: 'tool', name, activityId: repeated.id, isError: true, text: 'The user denied this tool call.',
+    })
     expect(await readFile(file, 'utf8')).toBe(name === 'edit_file' ? 'private content updated' : original)
-    expect(received[1]).toMatchObject({ role: 'tool', name, isError: false, text: result })
     const restored = openConversationStore(sessions).snapshot(sessionId)
     const summary = restored.activities.find(({ kind, runId }) => kind === 'thinking' && runId === allowed.run.id)
     expect(summary).toMatchObject({ status: 'completed', summary: 'Checking the approved result.' })
@@ -127,13 +155,11 @@ test.each(externalTools)('external %s accesses contents only after approval of t
 
     const canceled = await runs.submit({ sessionId, requestId: 'canceled', text: 'Try once more', model })
     if (canceled.status !== 'accepted') throw new Error('Run not accepted')
-    const pending = await until(sessionId, (snapshot) => snapshot.activities.find(({ status }) => status === 'pending'))
+    const pending = await pendingCall()
     expect(await runs.cancel(sessionId, canceled.run.id)).toBe(true)
     expect(runs.answerApproval(sessionId, pending.id, 'approve')).toEqual({ status: 'stale' })
     expect(openConversationStore(sessions).snapshot(sessionId).activities.find(({ id }) => id === pending.id)?.status).toBe('expired')
-    expect(externalReads()).toEqual(expectedReads)
-    expect(externalListings()).toBe(expectedListings)
-    expect(edits).toHaveBeenCalledTimes(name === 'edit_file' ? 1 : 0)
+    expectOnlyApprovedCallExecuted()
   } finally {
     edits.mockRestore()
     listings.mockRestore()

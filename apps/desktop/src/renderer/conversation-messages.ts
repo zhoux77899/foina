@@ -13,7 +13,6 @@ export interface ConversationMessages {
   configureModels: string;
   sessionDetails: string;
   sessionId: string;
-  requestId: string;
   copySessionId: string;
   sessionIdCopied: string;
   copyFailed: string;
@@ -91,7 +90,7 @@ export const conversationCatalog: Record<AppLanguage, ConversationMessages> = {
     prompt: "Message Foina", send: "Send", stop: "Stop",
     userMessage: "Your message", assistantMessage: "Assistant reply",
     model: "Model", models: "Models", chooseModel: "Choose a model", configureModels: "Model settings",
-    sessionDetails: "Session details", sessionId: "Session ID", requestId: "Request ID", copySessionId: "Copy session ID",
+    sessionDetails: "Session details", sessionId: "Session ID", copySessionId: "Copy session ID",
     sessionIdCopied: "Copied", copyFailed: "Could not copy the session ID.",
     runNumber: (number) => `Run ${number}`,
     runBusy: (id) => `Message not sent. Active Run ${id}.`,
@@ -151,7 +150,7 @@ export const conversationCatalog: Record<AppLanguage, ConversationMessages> = {
     prompt: "给 Foina 发消息", send: "发送", stop: "停止",
     userMessage: "你的消息", assistantMessage: "助手回复",
     model: "模型", models: "模型", chooseModel: "选择模型", configureModels: "模型设置",
-    sessionDetails: "会话详情", sessionId: "会话 ID", requestId: "请求 ID", copySessionId: "复制会话 ID",
+    sessionDetails: "会话详情", sessionId: "会话 ID", copySessionId: "复制会话 ID",
     sessionIdCopied: "已复制", copyFailed: "无法复制会话 ID。",
     runNumber: (number) => `第 ${number} 次运行`,
     runBusy: (id) => `消息未发送。当前运行中的任务为 ${id}。`,

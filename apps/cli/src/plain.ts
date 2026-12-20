@@ -1,7 +1,7 @@
 import type { AgentActivity } from '../../../packages/runtime/src/agent'
 import type { ConversationMessage } from '../../../packages/runtime/src/conversation'
 import { messages } from './messages'
-import { describeActivity, describeRun, safe, singleLine, timeline, type View } from './view'
+import { describeActivity, describeRun, describeWorkspace, safe, singleLine, timeline, type View } from './view'
 
 export function createPlainView(write: (text: string) => void): View {
   let streaming: string | undefined
@@ -27,9 +27,9 @@ export function createPlainView(write: (text: string) => void): View {
     write(safe(text))
   }
 
-  function activity(item: AgentActivity) {
+  function activity(item: AgentActivity, workspace: string) {
     if (item.kind === 'thinking' && item.status === 'running') return
-    line(describeActivity(item))
+    line(describeActivity(item, workspace))
     if (item.status !== 'pending') return
     line(item.kind === 'tool' ? messages.decide(item.id) : messages.answer(item.id))
   }
@@ -43,7 +43,7 @@ export function createPlainView(write: (text: string) => void): View {
     },
     render({ workspace, snapshot, menu, model }, event) {
       if (!workspaceShown) {
-        line(messages.workspace + ' ' + singleLine(workspace))
+        line(describeWorkspace(workspace))
         workspaceShown = true
       }
       if (!event) {
@@ -58,7 +58,7 @@ export function createPlainView(write: (text: string) => void): View {
           for (const item of timeline(event.snapshot)) {
             if (item.kind === 'run') line(describeRun(item.run))
             if (item.kind === 'message') message(item.message)
-            if (item.kind === 'activity') activity(item.activity)
+            if (item.kind === 'activity') activity(item.activity, workspace)
           }
           if (event.snapshot.runs.at(-1)?.status !== 'running') flush()
           break
@@ -75,7 +75,7 @@ export function createPlainView(write: (text: string) => void): View {
           }
           break
         }
-        case 'activity': activity(event.activity); break
+        case 'activity': activity(event.activity, workspace); break
         case 'model': line(messages.model + ' ' + singleLine(event.model.modelId)); break
         case 'title': break
       }

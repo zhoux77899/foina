@@ -1,4 +1,4 @@
-import type { AgentActivity } from '../../../packages/runtime/src/agent'
+import { recordedToolApproval, type AgentActivity, type AgentToolActivity } from '../../../packages/runtime/src/agent'
 import type {
   ConversationMessage, ConversationSnapshot, ConversationUpdate, ModelRef, Run,
 } from '../../../packages/runtime/src/conversation'
@@ -28,6 +28,14 @@ export function safe(text: string): string {
 
 export function singleLine(text: string): string {
   return safe(text).replace(/\n/g, ' ')
+}
+
+export function displayPath(path: string): string {
+  return safe(/[\r\n]/.test(path) ? JSON.stringify(path) : path)
+}
+
+export function describeWorkspace(workspace: string): string {
+  return messages.workspace + ' ' + displayPath(workspace)
 }
 
 type Item = { kind: 'run'; run: Run } | { kind: 'message'; message: ConversationMessage }
@@ -63,7 +71,14 @@ export function describeRun(run: Run): string {
   return `${messages.run} ${run.id} ${run.status}${reason ? ` (${reason})` : ''}`
 }
 
-export function describeActivity(activity: AgentActivity): string {
+export function describeToolAccess(activity: AgentToolActivity) {
+  if (activity.status === 'pending' && activity.tool.action === 'read_file') return messages.readOnly
+  const approval = recordedToolApproval(activity)
+  if (approval === 'automatic') return messages.automatic
+  if (approval === 'user') return messages.approved
+}
+
+export function describeActivity(activity: AgentActivity, workspace: string): string {
   const { id, status } = activity
   switch (activity.kind) {
     case 'thinking': return `${messages.thinking} · ${status}\n${safe(activity.summary)}`
@@ -89,15 +104,17 @@ export function describeActivity(activity: AgentActivity): string {
     case 'tool': {
       const { action, ...details } = activity.tool
       const name = status === 'pending' ? messages.approval : messages.tool
-      const rows = [[name, id, action, status, activity.failure].filter(Boolean).join(' ')]
+      const header = [name, id, action, status, activity.failure].filter(Boolean).join(' ')
+      const rows = [[header, describeToolAccess(activity)].filter(Boolean).join(' · ')]
       if (status === 'pending') {
+        rows.push(describeWorkspace(workspace))
         // Include every prepared argument, including the exact command, search filters or diff.
         for (const [key, value] of Object.entries(details)) {
           rows.push(key + ': ' + (key === 'diff' ? safe(String(value)) : safe(JSON.stringify(value))))
         }
       } else {
         const tool = activity.tool
-        rows.push(singleLine(tool.action === 'invalid' ? tool.name : tool.path))
+        rows.push(displayPath(tool.action === 'invalid' ? tool.name : tool.path))
         if (tool.action === 'run_command') rows.push(safe(tool.command))
         if (activity.exitCode !== undefined) rows.push(messages.exitCode + ' ' + activity.exitCode)
         if (activity.truncated) rows.push(messages.truncated)

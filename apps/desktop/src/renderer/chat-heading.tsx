@@ -27,7 +27,7 @@ function RunDetails({ runs, waiting, messages }: RunDetailsProps) {
             <code>{run.id}</code>
             {request && (
               <>
-                <div className="chat-details-label">{messages.requestId}</div>
+                <div className="chat-details-label">{messages.agent.requestId}</div>
                 <code>{request.id}</code>
               </>
             )}

@@ -3,7 +3,10 @@ import {
   type AutocompleteProvider, type Terminal,
 } from '@earendil-works/pi-tui'
 import type { AgentActivity, AgentToolActivity } from '../../../packages/runtime/src/agent'
-import { describeActivity, describeRun, safe, singleLine, timeline, type Screen, type Submit, type View } from './view'
+import {
+  describeActivity, describeRun, describeToolAccess, describeWorkspace, displayPath, safe, singleLine, timeline,
+  type Screen, type Submit, type View,
+} from './view'
 import { terminalMessages as messages } from './terminal-messages'
 import { QuestionForm, type Choice } from './terminal-question'
 
@@ -35,7 +38,7 @@ const commands: AutocompleteProvider = {
 function history(state: Screen, width: number, wrapped: WeakMap<object, string[]>) {
   const { snapshot, workspace } = state
   const session = snapshot ? messages.session + ' ' + singleLine(snapshot.session.id) : messages.draft
-  const lines = wrapTextWithAnsi(accent('◆ ' + messages.brand) + muted('  ·  ' + session + '\n' + singleLine(workspace)), width)
+  const lines = wrapTextWithAnsi(accent('◆ ' + messages.brand) + muted('  ·  ' + session + '\n' + displayPath(workspace)), width)
   // Keep status after each Run, so a long reply can complete without redrawing earlier rows.
   let status = ''
   let approvalRow = -1
@@ -59,7 +62,7 @@ function history(state: Screen, width: number, wrapped: WeakMap<object, string[]
       } else {
         const paint = item.activity.status === 'pending' ? warning : muted
         const detail = item.activity.kind === 'question' && item.activity.status === 'pending'
-          ? messages.questionPending(item.activity.id) : describeActivity(item.activity)
+          ? messages.questionPending(item.activity.id) : describeActivity(item.activity, workspace)
         text = paint(safe(detail))
       }
       rows = wrapTextWithAnsi(text, width)
@@ -71,16 +74,32 @@ function history(state: Screen, width: number, wrapped: WeakMap<object, string[]
   return { lines, approvalRow }
 }
 
-function approvalSummary({ tool, id }: AgentToolActivity, width: number, available: number) {
-  const title = 'external' in tool && tool.external ? messages.external(tool.action) : tool.action
-  const rawPath = tool.action === 'invalid' ? tool.name : tool.path
-  const path = safe(/[\r\n]/.test(rawPath) ? JSON.stringify(rawPath) : rawPath)
-  const offset = visibleWidth(path) - width + 1
-  const target = offset > 1 ? '…' + sliceByColumn(path, offset, width - 1, true) : path
+function approvalSummary(activity: AgentToolActivity, workspace: string, width: number, available: number) {
+  const { tool, id } = activity
+  const action = [tool.action, describeToolAccess(activity)].filter(Boolean).join(' · ')
+  let title = action
+  if ('external' in tool && tool.external) {
+    title = messages.external(action)
+    if (visibleWidth(title) > width) title = messages.compactExternal(action)
+  }
   const rows = wrapTextWithAnsi(warning(title), width)
-  if (tool.action !== 'run_command' || rows.length + 2 <= available) rows.push(warning(target))
-  if (tool.action === 'run_command') rows.push(warning(truncateToWidth(safe(JSON.stringify(tool.command)), width, '…')))
+  const context = describeWorkspace(workspace)
+  const path = displayPath(tool.action === 'invalid' ? tool.name : tool.path)
+  const paths = wrapTextWithAnsi(warning(context + '\n' + path), width)
   const request = wrapTextWithAnsi(muted(singleLine(id)), width)
+  const command = tool.action === 'run_command' ? safe(JSON.stringify(tool.command)) : undefined
+  const pathRows = available - rows.length - request.length - (command ? 1 : 0)
+  if (paths.length <= pathRows) {
+    rows.push(...paths)
+  } else if (!command || rows.length + 2 <= available) {
+    // Keep the target and ID beside the choices. Full arguments remain in the scrollable transcript.
+    if (pathRows > 1) rows.push(warning(truncateToWidth(context, width, '…')))
+    const compact = path + '  ·  ' + context
+    const offset = visibleWidth(path) - width + 1
+    const target = offset > 1 ? '…' + sliceByColumn(path, offset, width - 1, true) : path
+    rows.push(warning(visibleWidth(compact) <= width ? compact : target))
+  }
+  if (command) rows.push(warning(truncateToWidth(command, width, '…')))
   if (rows.length + request.length <= available) rows.push(...request)
   return rows
 }
@@ -298,7 +317,7 @@ export function createTerminal(submit: Submit, terminal: Terminal = new ProcessT
     const top = lines.length + shortcuts.length - terminal.rows
     if (responding && !screen.menu && pending?.kind === 'tool' && transcript.approvalRow < top) {
       const available = terminal.rows - (lines.length - controls)
-      const summary = approvalSummary(pending, width, available)
+      const summary = approvalSummary(pending, screen.workspace, width, available)
       lines.splice(controls, 0, ...summary)
       shortcuts.length = Math.max(0, Math.min(shortcuts.length, available - summary.length))
     }

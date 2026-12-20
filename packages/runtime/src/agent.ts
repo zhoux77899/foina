@@ -19,6 +19,13 @@ export type AgentToolActivity = ActivityPosition & {
   truncated?: boolean
 }
 
+// Preserve the desktop interpretation of stored activities without an explicit approval mode.
+export function recordedToolApproval({ status, approval, tool }: AgentToolActivity): AgentToolActivity['approval'] {
+  if (status === 'pending' || status === 'denied' || status === 'expired') return
+  if (approval) return approval
+  if (tool.action !== 'invalid' && tool.action !== 'use_skill') return 'user'
+}
+
 export type AgentThinkingActivity = ActivityPosition & {
   kind: 'thinking'
   status: 'running' | 'completed' | 'interrupted'

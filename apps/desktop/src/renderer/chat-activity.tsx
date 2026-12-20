@@ -1,5 +1,7 @@
 import { useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type Ref } from "react";
-import type { AgentActivity, AgentToolActivity, AgentToolOutput, ApprovalDecision } from "../../../../packages/runtime/src/agent";
+import {
+  recordedToolApproval, type AgentActivity, type AgentToolActivity, type AgentToolOutput, type ApprovalDecision,
+} from "../../../../packages/runtime/src/agent";
 import type { AgentMessages } from "./agent-messages";
 import { Button } from "./board-ui/buttons";
 import { QuestionActivity } from "./chat-questions";
@@ -48,7 +50,7 @@ function ToolActivity({ activity, messages, workspaceId, workspacePath, sessionI
   const approvalFocus = useRef<HTMLButtonElement | null>(null);
   const statusText = useRef<HTMLSpanElement>(null);
   const [output, setOutput] = useState<AgentToolOutput | "loading" | "error" | null>(null);
-  const { id, tool, status, failure, approval } = activity;
+  const { id, tool, status, failure } = activity;
   const pending = status === "pending";
 
   useLayoutEffect(() => {
@@ -90,15 +92,16 @@ function ToolActivity({ activity, messages, workspaceId, workspacePath, sessionI
   const title = edited && tool.mode === "create" ? messages.createFile
     : edited && tool.mode === "replace" ? messages.replaceText : messages.actions[tool.action];
   const pattern = tool.action === "glob_files" ? tool.pattern : tool.action === "search_files" ? tool.glob : undefined;
-  const approved = approval !== "automatic" && tool.action !== "invalid" && tool.action !== "use_skill"
-    && !pending && status !== "denied" && status !== "expired";
+  const approval = recordedToolApproval(activity);
   return (
     <li className="chat-activity" data-status={status} data-testid="chat-tool-activity">
       <section aria-labelledby={titleId} className="activity-body">
         <div className="activity-heading">
           <h2 id={titleId}>{title}</h2>
           <span className="activity-status" ref={statusText} tabIndex={-1} role="status">
-            {approval === "automatic" ? `${messages.automatic} · ` : approved && `${messages.approved} · `}
+            {pending && tool.action === "read_file" && `${messages.readOnly} · `}
+            {approval === "automatic" && `${messages.automatic} · `}
+            {approval === "user" && `${messages.approved} · `}
             {messages.toolStatus[status]}
           </span>
         </div>
@@ -146,6 +149,7 @@ function ToolActivity({ activity, messages, workspaceId, workspacePath, sessionI
         {activity.exitCode !== undefined && <p className="activity-meta">{messages.exitCode(activity.exitCode)}</p>}
         {failure && <p className="activity-meta">{messages.failures[failure]}</p>}
         {activity.truncated && <p className="activity-meta">{messages.outputTruncated}</p>}
+        {pending && <div className="activity-meta">{messages.requestId} <code>{id}</code></div>}
         {pending && (
           <div className="activity-actions" onFocusCapture={(event) => {
             if (event.target instanceof HTMLButtonElement) approvalFocus.current = event.target;
