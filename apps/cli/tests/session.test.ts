@@ -18,7 +18,7 @@ const snapshot: ConversationSnapshot = {
   ],
 }
 const approval: AgentToolActivity = {
-  id: 'read', runId: run.id, afterMessageId: 'reply', kind: 'tool', status: 'pending',
+  id: 'read', runId: run.id, afterMessageId: 'reply', kind: 'tool', status: 'pending', approval: 'user',
   tool: { action: 'read_file', path: '/outside/note.txt', external: true },
 }
 
@@ -47,11 +47,71 @@ test('EOF after an accepted Approval waits for the separate observation stream t
     },
   })
   await cli.start(session.id)
+  expect(cli.output()).toContain('Approval read read_file pending · Read-only\nWorkspace /project\n' +
+    'path: "/outside/note.txt"\nexternal: true\n/approve read or /deny read')
   expect(await cli.submit('/approve read')).toBe(true)
   cli.finishInput()
   events.emit('release')
   expect(await cli.exit).toBe(0)
+  expect(cli.output()).toContain('Tool read read_file succeeded · Approved once\n/outside/note.txt')
   expect(cli.output()).toContain('Foina: Note received.\nRun run completed')
+})
+
+test('rejoining distinguishes Approval decisions from execution results and only loads output on request', async () => {
+  const activities: AgentToolActivity[] = [
+    { ...approval, id: 'skip', status: 'denied' },
+    { ...approval, id: 'gone', status: 'expired' },
+    { ...approval, id: 'missing', status: 'failed', failure: 'not-found' },
+    { ...approval, id: 'legacy', status: 'succeeded', approval: undefined },
+    { ...approval, id: 'invalid', status: 'failed', approval: undefined,
+      tool: { action: 'invalid', name: 'unknown' }, failure: 'unknown-tool' },
+    { ...approval, id: 'skill', status: 'succeeded', approval: undefined,
+      tool: { action: 'use_skill', name: 'review', path: '/project/SKILL.md', source: 'project' } },
+    { ...approval, id: 'local', status: 'succeeded', approval: 'automatic', hasOutput: true,
+      tool: { action: 'read_file', path: '/project/README.md', external: false } },
+  ]
+  const calls: string[] = []
+  const cli = pipe({
+    async *observeConversation(_id, signal) {
+      yield { type: 'snapshot', snapshot: { ...snapshot, activities } }
+      await once(signal!, 'abort')
+    },
+    async agentOutput(_sessionId, id) {
+      calls.push(id)
+      return { text: 'Saved README' }
+    },
+  })
+  await cli.start(session.id)
+  expect(cli.output().match(/^Tool .*$/gm)).toEqual([
+    'Tool skip read_file denied',
+    'Tool gone read_file expired',
+    'Tool missing read_file failed not-found · Approved once',
+    'Tool legacy read_file succeeded · Approved once',
+    'Tool invalid invalid failed unknown-tool',
+    'Tool skill use_skill succeeded',
+    'Tool local read_file succeeded · Automatic',
+  ])
+  expect(calls).toEqual([])
+  expect(await cli.submit('/output local')).toBe(true)
+  expect(calls).toEqual(['local'])
+  expect(cli.output()).toContain('Saved README')
+  cli.close()
+})
+
+test('a new search Approval keeps its workspace and exact filters together in plain text', () => {
+  const search: AgentToolActivity = {
+    ...approval, id: 'find',
+    tool: {
+      action: 'search_files', path: '/outside', external: true, query: '^draft$', mode: 'regex',
+      glob: '**/*.md', caseSensitive: false, includeIgnored: true,
+    },
+  }
+  let output = ''
+  const view = createPlainView(text => { output += text })
+  view.render({ workspace: session.workspacePath, model, snapshot: { ...snapshot, activities: [search] } },
+    { type: 'activity', sequence: 2, activity: search })
+  expect(output).toContain('Approval find search_files pending\nWorkspace /project\npath: "/outside"\nexternal: true\n' +
+    'query: "^draft$"\nmode: "regex"\nglob: "**/*.md"\ncaseSensitive: false\nincludeIgnored: true\n/approve find or /deny find')
 })
 
 test('retrying an unacknowledged draft finds the same Run even when it finished before subscription', async () => {

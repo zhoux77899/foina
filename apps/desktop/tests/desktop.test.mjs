@@ -16,22 +16,22 @@ const desktopDirectory = fileURLToPath(new URL("../", import.meta.url));
 const mainEntry = fileURLToPath(new URL("../out/main/index.js", import.meta.url));
 const cliEntry = fileURLToPath(new URL("../../cli/out/foina.mjs", import.meta.url));
 
-function interceptSubmissions(ipcMain, remaining, pauseSubmissions) {
+function interceptRequests(ipcMain, remaining, pauseChannel) {
   const handle = ipcMain.handle;
   globalThis.foinaLostSubmitAcknowledgments = [];
   function pause(stage) {
-    return new Promise((resume) => { globalThis.foinaSubmission = { stage, resume }; });
+    return new Promise((resume) => { globalThis.foinaRequest = { stage, resume }; });
   }
   ipcMain.handle = (channel, listener) => {
-    if (channel !== "desktop:submit-prompt") return handle.call(ipcMain, channel, listener);
+    if (channel !== (pauseChannel ?? "desktop:submit-prompt")) return handle.call(ipcMain, channel, listener);
     ipcMain.handle = handle;
-    return handle.call(ipcMain, channel, async (event, input) => {
-      if (pauseSubmissions) await pause("request");
-      const result = await listener(event, input);
-      if (pauseSubmissions) await pause("response");
-      if (result.status === "accepted" && remaining > 0) {
+    return handle.call(ipcMain, channel, async (event, ...args) => {
+      if (pauseChannel) await pause("request");
+      const result = await listener(event, ...args);
+      if (pauseChannel) await pause("response");
+      if (remaining > 0 && result.status === "accepted") {
         remaining -= 1;
-        globalThis.foinaLostSubmitAcknowledgments.push(input.requestId);
+        globalThis.foinaLostSubmitAcknowledgments.push(args[0].requestId);
         throw new Error("Simulated lost submit acknowledgment");
       }
       return result;
@@ -39,7 +39,7 @@ function interceptSubmissions(ipcMain, remaining, pauseSubmissions) {
   };
 }
 
-async function createFixture(t, { lostSubmitAcknowledgments = 0, pauseSubmissions = false } = {}) {
+async function createFixture(t, { lostSubmitAcknowledgments = 0, pauseChannel = null } = {}) {
   await access(mainEntry);
   const directory = await mkdtemp(join(tmpdir(), "foina-desktop-"));
   const runtime = createRuntimeFixture(join(directory, "runtime"));
@@ -85,8 +85,8 @@ async function createFixture(t, { lostSubmitAcknowledgments = 0, pauseSubmission
     [
       'const { app, ipcMain } = require("electron");',
       `app.setPath("userData", ${JSON.stringify(userData)});`,
-      ...(lostSubmitAcknowledgments > 0 || pauseSubmissions
-        ? [`(${interceptSubmissions.toString()})(ipcMain, ${lostSubmitAcknowledgments}, ${pauseSubmissions});`] : []),
+      ...(lostSubmitAcknowledgments > 0 || pauseChannel
+        ? [`(${interceptRequests.toString()})(ipcMain, ${lostSubmitAcknowledgments}, ${JSON.stringify(pauseChannel)});`] : []),
       `require(${JSON.stringify(mainEntry)});`,
     ].join("\n"),
   );
@@ -396,10 +396,10 @@ async function createExchange(t, options) {
       },
     };
   }
-  return { ...fixture, cli, configureModel, provider };
+  return { ...fixture, cli, configureModel, provider, readme };
 }
 
-async function openSharedSession(t, options) {
+async function openDesktopSession(t, options) {
   const fixture = await createExchange(t, options);
   const { client } = fixture.runtime;
   await client.connect();
@@ -409,11 +409,16 @@ async function openSharedSession(t, options) {
   const { app, window } = await fixture.launch();
   await respondToPicker(app, window.getByTestId("sidebar-open"), fixture.first);
   await sessionButton(window, session.title).click();
-  const terminal = fixture.cli("join", session.id);
-  await terminal.see(`Session ${session.id}`);
-  const stage = () => app.evaluate(() => globalThis.foinaSubmission?.stage);
-  const resume = () => app.evaluate(() => globalThis.foinaSubmission.resume());
-  return { fixture, session, window, terminal, stage, resume };
+  const stage = () => app.evaluate(() => globalThis.foinaRequest?.stage);
+  const resume = () => app.evaluate(() => globalThis.foinaRequest.resume());
+  return { fixture, session, window, stage, resume };
+}
+
+async function openSharedSession(t, options) {
+  const desktop = await openDesktopSession(t, options);
+  const terminal = desktop.fixture.cli("join", desktop.session.id);
+  await terminal.see(`Session ${desktop.session.id}`);
+  return { ...desktop, terminal };
 }
 
 async function expectDesktopRun(window, id, status) {
@@ -424,7 +429,7 @@ async function expectDesktopRun(window, id, status) {
 }
 
 test("competing desktop and CLI submissions keep the rejected draft out of the Run", { timeout: 60_000 }, async (t) => {
-  const { fixture, session, window, terminal, stage, resume } = await openSharedSession(t, { pauseSubmissions: true });
+  const { fixture, session, window, terminal, stage, resume } = await openSharedSession(t, { pauseChannel: "desktop:submit-prompt" });
   const { observer } = fixture.runtime;
   const prompt = window.getByTestId("chat-prompt");
   const send = window.getByRole("button", { name: "Send", exact: true });
@@ -491,7 +496,7 @@ test("competing desktop and CLI submissions keep the rejected draft out of the R
 });
 
 test("a late busy response keeps the desktop draft through the next CLI Run", { timeout: 60_000 }, async (t) => {
-  const { fixture, session, window, terminal, stage, resume } = await openSharedSession(t, { pauseSubmissions: true });
+  const { fixture, session, window, terminal, stage, resume } = await openSharedSession(t, { pauseChannel: "desktop:submit-prompt" });
   const prompt = window.getByTestId("chat-prompt");
   await prompt.fill("Unsent message");
   await window.getByRole("button", { name: "Send", exact: true }).click();
@@ -666,6 +671,89 @@ test("a CLI joins a streaming desktop Session and streams its follow-up back to 
     `${index % 2 === 0 ? "User" : "Foina"}: ${text}`));
   assert.equal(fixture.provider.requests.filter(isCompletionReview).length, 2);
   assert.deepEqual(await observer.connect(), identity);
+});
+
+test("a CLI joins a pending Approval and shares competing README decisions with the desktop", { timeout: 60_000 }, async (t) => {
+  const { fixture, session, window, stage, resume } = await openDesktopSession(t, {
+    pauseChannel: "desktop:answer-agent-approval",
+  });
+  const read = () => fixture.runtime.observer.readConversation(session.id);
+  const tool = window.getByTestId("chat-tool-activity").last();
+  const stale = "This request has already been handled or expired.";
+
+  async function requestRead() {
+    await window.getByTestId("chat-prompt").fill("Read the external README");
+    await window.getByRole("button", { name: "Send", exact: true }).click();
+    await expect(tool).toHaveAttribute("data-status", "pending");
+    const activity = (await read()).activities.at(-1);
+    await expect(tool.getByRole("heading")).toHaveText("Read file");
+    await expect(tool.getByRole("status")).toHaveText("Read-only · Approval required");
+    await expect(tool).toContainText(`Request ID ${activity.id}`);
+    await expect(tool).toContainText(`Workspace ${fixture.first}`);
+    await expect(tool).toContainText(fixture.readme);
+    return activity;
+  }
+
+  const first = await requestRead();
+  const terminal = fixture.cli("join", session.id);
+  await terminal.see(`Run ${first.runId} running`);
+  await terminal.see(`Approval ${first.id} read_file pending · Read-only\nWorkspace ${fixture.first}`);
+  await terminal.see(`path: ${JSON.stringify(fixture.readme)}`);
+  await terminal.see(`/approve ${first.id} or /deny ${first.id}`);
+
+  async function expectOutcome(activity, status, cliResult, reply) {
+    await terminal.see(`Tool ${activity.id} read_file ${cliResult}`);
+    await terminal.see(`Foina: ${reply}`);
+    await terminal.see(`Run ${activity.runId} completed`);
+    await expect(tool).toHaveAttribute("data-status", status);
+    await expect(tool.locator(".activity-actions")).toHaveCount(0);
+    await expect(window.getByText(reply, { exact: true })).toBeVisible();
+    const snapshot = await read();
+    assert.equal(snapshot.activities.at(-1).id, activity.id);
+    assert.equal(snapshot.messages.at(-1).runId, activity.runId);
+    assert.equal(snapshot.messages.at(-1).text, reply);
+  }
+
+  // Hold the desktop decision before it reaches the Runtime so the CLI denial wins.
+  await tool.getByRole("button", { name: "Approve once" }).press("Enter");
+  await expect.poll(stage).toBe("request");
+  terminal.send(`/deny ${first.id}`);
+  await terminal.see(`Tool ${first.id} read_file denied`);
+  await resume();
+  await expect.poll(stage).toBe("response");
+  await resume();
+  await expect(tool.getByText(stale)).toBeVisible();
+  await expectOutcome(first, "denied", "denied", "The request was denied.");
+  await expect(tool.getByText("Denied", { exact: true })).toBeVisible();
+
+  // Submit the CLI denial while the desktop is still waiting for its approval acknowledgment.
+  const second = await requestRead();
+  assert.notEqual(second.id, first.id);
+  await terminal.see(`Approval ${second.id} read_file pending`);
+  await tool.getByRole("button", { name: "Approve once" }).press("Enter");
+  await expect.poll(stage).toBe("request");
+  await resume();
+  await expect.poll(stage).toBe("response");
+  terminal.send(`/deny ${second.id}`);
+  await terminal.see(stale);
+  await resume();
+  await expectOutcome(second, "succeeded", "succeeded · Approved once", "I received the README.");
+  await expect(tool.getByRole("status")).toHaveText("Approved once · Completed");
+
+  await rm(fixture.readme);
+  const missing = await requestRead();
+  await terminal.see(`Approval ${missing.id} read_file pending`);
+  await window.getByTestId("settings-open").click();
+  await selectSetting(window, "language", "简体中文");
+  await window.getByTestId("settings-back").press("Enter");
+  await expect(tool).toContainText(`请求 ID ${missing.id}`);
+  await expect(tool.getByRole("status")).toHaveText("只读 · 等待批准");
+  terminal.send(`/approve ${missing.id}`);
+  await expectOutcome(missing, "failed", "failed not-found · Approved once", "The README is missing.");
+  await expect(tool.getByRole("status")).toHaveText("已批准一次 · 执行失败");
+  await expect(tool).toContainText("目标不存在。");
+  terminal.send("/exit");
+  await terminal.finished();
 });
 
 test("a standalone CLI and desktop share cancellation, an Approval and a Question", { timeout: 75_000 }, async (t) => {
@@ -1258,12 +1346,18 @@ test("answers questions inline and reviews external search and replacement detai
   const tool = window.getByTestId("chat-tool-activity").last();
   await request("Search the external folder");
   await expect(tool).toHaveAttribute("data-status", "pending");
+  const search = (await client.readConversation(session.id)).activities.at(-1);
+  await expect(tool).toContainText(`Request ID ${search.id}`);
+  await expect(tool).toContainText(fixture.first);
   for (const detail of ["Regular expression", "^draft$", "Case insensitive", "**/*.md", "Includes ignored files"]) {
     await expect(tool).toContainText(detail);
   }
   await tool.getByRole("button", { name: "Deny" }).press("Enter");
   await request("Replace the external fragment");
   await expect(tool).toHaveAttribute("data-status", "pending");
+  const edit = (await client.readConversation(session.id)).activities.at(-1);
+  await expect(tool).toContainText(`Request ID ${edit.id}`);
+  assert.notEqual(edit.id, search.id);
   await expect(tool).toContainText("Replace text");
   await expect(tool.locator("pre")).toContainText("-draft");
   await expect(tool.locator("pre")).toContainText("+published");

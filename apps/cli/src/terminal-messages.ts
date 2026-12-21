@@ -21,6 +21,7 @@ export const terminalMessages = {
   select: ['↑↓ select', 'Enter confirm', 'Esc back'],
   approval: 'Approve once',
   external: (action: string) => `${action}  ·  Outside project`,
+  compactExternal: (action: string) => `${action} · External`,
   deny: 'Deny',
   recommended: 'Recommended',
   writeIn: 'Write an answer',

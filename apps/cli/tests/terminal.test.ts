@@ -315,6 +315,33 @@ test('does not approve on Enter or retain a choice through menu changes', async 
   const text = await terminal.frame()
   expect(text).toContain('echo foina')
   expect(text).toContain('Approval activity')
+  expect(text).toContain('Workspace /project')
+})
+
+test('shows the full read request beside the choices after the workspace header scrolls away', async () => {
+  const terminal = fixture(44, 18)
+  const id = '35a2b171-a215-44b7-85f4-c151e87b7577'
+  const read = {
+    ...activity, id, kind: 'tool', approval: 'user',
+    tool: { action: 'read_file', path: '/outside/README.md', external: true, startLine: 3, endLine: 7 },
+  } satisfies AgentActivity
+  terminal.render(running(read, 'Checking the request.\n'.repeat(40)))
+  const pending = await terminal.frame()
+  expect(pending).toContain(id)
+  expect(pending).toContain('read_file pending · Read-only')
+  expect(pending).toContain('Workspace /project')
+  expect(pending).toContain('/outside/README.md')
+  expect(pending).toContain('external: true')
+  expect(pending).toContain('startLine: 3')
+  expect(pending).toContain('endLine: 7')
+  expect(pending).toContain('Approve once')
+  expect(pending).toContain('Deny')
+  terminal.render(running({ ...read, status: 'failed', failure: 'not-found' }))
+  const result = await terminal.frame()
+  expect(result).toContain('Approved once')
+  expect(result).toContain('failed not-found')
+  expect(result).not.toContain('Approve once')
+  expect(result).not.toContain('Deny')
 })
 
 test('keeps the Approval visible below a long diff and lets users scroll back before deciding', async () => {
@@ -330,6 +357,7 @@ test('keeps the Approval visible below a long diff and lets users scroll back be
   const viewport = await terminal.frame()
   expect(viewport).toContain('edit_file')
   expect(viewport).toContain(id)
+  expect(viewport).toContain('Workspace /project')
   expect(viewport).toContain('status.txt')
   expect(viewport).toContain('+Stage: ready')
   expect(viewport).toContain('Approve once')
@@ -341,6 +369,37 @@ test('keeps the Approval visible below a long diff and lets users scroll back be
   terminal.type(enter)
   expect(await terminal.frame('Approve once')).toContain(id)
   expect(terminal.calls).toEqual([])
+})
+
+test('keeps the full request ID beside the choices in a five-row external read', async () => {
+  const terminal = fixture(40, 5)
+  const id = '5788bf26-adf3-4bda-9192-47cbe03a4b69'
+  terminal.render(running({
+    ...activity, id, kind: 'tool', tool: { action: 'read_file', path: '/tmp/README.md', external: true },
+  }))
+  const viewport = await terminal.frame()
+  expect(viewport).toContain(id)
+  expect(viewport).toContain('read_file · Read-only · External')
+  expect(viewport).toContain('/tmp/README.md')
+  expect(viewport).toContain('Workspace /project')
+  expect(viewport).toContain('Approve once')
+  expect(viewport).toContain('Deny')
+})
+
+test('keeps the workspace beside a read decision when the target is taller than the terminal', async () => {
+  const terminal = fixture(44, 10)
+  const id = '5788bf26-adf3-4bda-9192-47cbe03a4b69'
+  const path = '/outside/' + 'long-folder/'.repeat(50) + 'README.md'
+  terminal.render(running({
+    ...activity, id, kind: 'tool', tool: { action: 'read_file', path, external: true },
+  }))
+  const viewport = await terminal.frame()
+  expect(viewport).toContain('read_file · Read-only')
+  expect(viewport).toContain('Workspace /project')
+  expect(viewport).toContain('README.md')
+  expect(viewport).toContain(id)
+  expect(viewport).toContain('Approve once')
+  expect(viewport).toContain('Deny')
 })
 
 test('distinguishes line breaks from spaces in the Approval summary', async () => {
@@ -368,6 +427,7 @@ test('prioritizes Approval details over the footer when the terminal is very sho
   const viewport = await terminal.frame()
   expect(viewport).toContain('edit_file')
   expect(viewport).toContain('C:\\notes\\status.txt')
+  expect(viewport).toContain('Workspace /project')
   expect(viewport).toContain(id)
   expect(viewport).toContain('Approve once')
   expect(viewport).toContain('Deny')
